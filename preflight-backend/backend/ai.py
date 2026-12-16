@@ -1,0 +1,178 @@
+"""AI layer. Supports Gemini, OpenAI, and Anthropic; returns deterministic fallbacks when unavailable."""
+import json
+import os
+import requests
+
+ALLOWED_SCENARIOS = ["reply_lost", "never_arrived", "exchange_down", "late_arrival", "rejected"]
+ALLOWED_FIX_BOTS = ["wait_recheck", "capped_retry", "check_first", "stop_and_alert"]
+
+
+def _provider():
+    p = os.getenv("AI_PROVIDER", "").lower()
+    if p in ("gemini", "openai", "anthropic"):
+        return p
+    if os.getenv("GEMINI_API_KEY"):
+        return "gemini"
+    if os.getenv("OPENAI_API_KEY"):
+        return "openai"
+    if os.getenv("ANTHROPIC_API_KEY"):
+        return "anthropic"
+    return ""
+
+
+def _api_key(provider: str) -> str:
+    if provider == "gemini":
+        return os.getenv("GEMINI_API_KEY", "")
+    if provider == "openai":
+        return os.getenv("OPENAI_API_KEY", "")
+    if provider == "anthropic":
+        return os.getenv("ANTHROPIC_API_KEY", "")
+    return ""
+
+
+def configured():
+    p = _provider()
+    return bool(os.getenv("AI_MODEL")) and bool(_api_key(p))
+
+
+def _ask(system: str, user: str, max_tokens: int = 700):
+    if not configured():
+        return None
+    p = _provider()
+    model = os.environ["AI_MODEL"]
+    key = _api_key(p)
+    try:
+        if p == "gemini":
+            r = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                params={"key": key},
+                json={
+                    "systemInstruction": {"parts": [{"text": system}]},
+                    "contents": [{"parts": [{"text": user}]}],
+                    "generationConfig": {
+                        "responseMimeType": "application/json",
+                        "maxOutputTokens": max_tokens,
+                    },
+                },
+                timeout=30,
+            )
+            r.raise_for_status()
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
+            if not text:
+                text = "".join(part.get("text", "") for part in parts)
+        elif p == "openai":
+            r = requests.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": "Bearer " + key},
+                json={
+                    "model": model,
+                    "response_format": {"type": "json_object"},
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                },
+                timeout=30,
+            )
+            r.raise_for_status()
+            text = r.json()["choices"][0]["message"]["content"]
+        else:
+            r = requests.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": key,
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "system": system,
+                    "messages": [{"role": "user", "content": user}],
+                },
+                timeout=30,
+            )
+            r.raise_for_status()
+            text = "".join(b.get("text", "") for b in r.json()["content"])
+        return json.loads(text[text.index("{"): text.rindex("}") + 1])
+    except Exception:
+        return None
+
+
+def default_policy_for(fault: str, current_bot_id: str) -> str:
+    """Rule-based fix policy mapping when AI is off or fails; never returns current_bot_id."""
+    mapping = {
+        "reply_lost": "wait_recheck",
+        "late_arrival": "wait_recheck",
+        "rejected": "capped_retry",
+        "never_arrived": "check_first",
+        "exchange_down": "check_first",
+    }
+    candidate = mapping.get(fault, "wait_recheck")
+    if candidate != current_bot_id:
+        return candidate
+    for alt in ALLOWED_FIX_BOTS:
+        if alt != current_bot_id:
+            return alt
+    return "stop_and_alert"
+
+
+def pick_fault(code: str, recommended_tests: list[str] | None = None) -> tuple[str, str]:
+    """Use static recommended_tests first; if AI is configured it may re-rank among allowed scenarios."""
+    default_fault = (
+        recommended_tests[0]
+        if recommended_tests and recommended_tests[0] in ALLOWED_SCENARIOS
+        else "reply_lost"
+    )
+    if not configured():
+        return default_fault, ""
+    allowed = [s for s in (recommended_tests or ALLOWED_SCENARIOS) if s in ALLOWED_SCENARIOS] or ALLOWED_SCENARIOS
+    d = _ask(
+        "You review Python trading bots for order-handling failures. Reply with JSON only.",
+        "Bot code:\n"
+        + code
+        + "\n\nChoose the single highest-priority failure to test from ONLY these allowed IDs: "
+        + ", ".join(allowed)
+        + '. Reply as {"fault": "...", "reason": "one sentence"}.',
+        200,
+    )
+    if isinstance(d, dict) and d.get("fault") in ALLOWED_SCENARIOS:
+        return str(d["fault"]), str(d.get("reason", ""))
+    return default_fault, ""
+
+
+def analyze(code: str, findings: list[dict], result: dict, fault: str, current_bot_id: str):
+    """
+    Explain the verified run result using only source, static findings, scenario, and verified facts.
+    Returns dict with validated enums, or None when AI is unavailable/fails.
+    """
+    slim_findings = [
+        {"rule": f["rule"], "line": f["line"], "message": f["message"]}
+        for f in findings
+    ]
+    facts = {
+        "scenario_run": fault,
+        "verdict": result.get("verdict"),
+        "orders_found": result.get("orders_found"),
+        "expected_orders": 1,
+        "timeline": [e["label"] for e in result.get("events", [])],
+    }
+    allowed_fixes = [b for b in ALLOWED_FIX_BOTS if b != current_bot_id]
+    d = _ask(
+        "You explain trading-bot test results to a trader. Use only the facts given. Do not invent order IDs "
+        "or numbers. Reply with JSON only.",
+        "Bot code:\n"
+        + code
+        + "\n\nStatic AST findings:\n"
+        + json.dumps(slim_findings)
+        + "\n\nVerified test facts:\n"
+        + json.dumps(facts)
+        + '\n\nReply as {"test_reason": "why this failure matters for this code", "risk_found": "the risk in the '
+        'code, or none", "explanation": "what happened, 2 sentences", "suggested_policy": '
+        + json.dumps(allowed_fixes)
+        + ' or null, "fix_explanation": "what the fix changes, 1 sentence"}.',
+    )
+    if not isinstance(d, dict):
+        return None
+    policy = d.get("suggested_policy")
+    if policy not in allowed_fixes:
+        d["suggested_policy"] = default_policy_for(fault, current_bot_id)
+    return d

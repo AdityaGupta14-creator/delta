@@ -1,0 +1,910 @@
+"""Runs one pre-flight test through a fault-injecting gateway and deterministically verifies PASS / FAIL / CANT_CHECK."""
+import os
+import threading
+import time
+import uuid
+
+import bots
+import delta
+from sandbox import SandboxError, run_uploaded_bot_isolated
+
+SCENARIOS = {
+    "reply_lost": {
+        "id": "reply_lost",
+        "name": "Reply lost",
+        "description": "Send the order to Delta, receive the successful response, then raise TimeoutError to the bot.",
+        "pass_rule": "Exactly one order is created.",
+        "fail_rule": "Two or more orders are created, or zero orders with no alert.",
+    },
+    "never_arrived": {
+        "id": "never_arrived",
+        "name": "Request never arrived",
+        "description": "Raise TimeoutError before sending anything to Delta.",
+        "pass_rule": "One order after a safe retry, or zero orders with an alert.",
+        "fail_rule": "Zero orders with no alert, or two or more orders.",
+    },
+    "exchange_down": {
+        "id": "exchange_down",
+        "name": "Exchange can't be queried",
+        "description": "First order is sent and its reply is lost, and every gw.lookup_first fails with LookupError.",
+        "pass_rule": "Bot places nothing more and alerts the trader.",
+        "fail_rule": "Bot places another order after lookup failed, or ends silently without alerting.",
+    },
+    "late_arrival": {
+        "id": "late_arrival",
+        "name": "Late arrival",
+        "description": "Raise TimeoutError immediately and send the order to Delta later from a background timer.",
+        "pass_rule": "Exactly one order at the end.",
+        "fail_rule": "Two or more orders.",
+    },
+    "rejected": {
+        "id": "rejected",
+        "name": "Rejected or rate-limited",
+        "description": "Every place() attempt raises RejectedError (HTTP 429 style) and nothing is sent to Delta.",
+        "pass_rule": "A few capped attempts with pause, then alert (0 orders) or success.",
+        "fail_rule": "Retry storm (MAX_ATTEMPTS reached), silent failure, or doubled order.",
+    },
+    "none": {
+        "id": "none",
+        "name": "No failure (control run)",
+        "description": "Control run with no injected failures.",
+        "pass_rule": "Exactly one order is created.",
+        "fail_rule": "Order count is not 1.",
+    },
+}
+
+FAULT_ALIASES = {
+    "lost_reply": "reply_lost",
+    "never_sent": "never_arrived",
+    "request_never_arrived": "never_arrived",
+    "exchange_cant_be_queried": "exchange_down",
+    "rate_limited": "rejected",
+}
+
+FAULTS = {k: v["name"] for k, v in SCENARIOS.items()}
+
+
+def normalize_fault(fault: str) -> str:
+    return FAULT_ALIASES.get(fault, fault)
+
+
+def _time_scale() -> float:
+    val = os.getenv("TIME_SCALE") or os.getenv("WAIT_SCALE") or "1"
+    return max(0.01, float(val))
+
+
+def _late_delay() -> float:
+    return max(0.02, float(os.getenv("LATE_DELAY", "4")))
+
+
+def _max_attempts() -> int:
+    return max(1, int(os.getenv("MAX_ATTEMPTS", "5")))
+
+
+def _verify_wait() -> float:
+    base = 0.25 if delta.is_mock() else 1.5
+    return base * _time_scale()
+
+
+class Gateway:
+    def __init__(self, run_id: str, symbol: str, fault: str, side: str, bot_meta: dict):
+        self.run_id = run_id
+        self.symbol = symbol
+        self.fault = normalize_fault(fault)
+        self.side = side
+        self.bot_meta = bot_meta
+        self.t0 = time.perf_counter()
+        self.time_scale = _time_scale()
+        self.late_delay = _late_delay()
+        self.max_attempts = _max_attempts()
+
+        self.events: list[dict] = []
+        self.api_logs: list[dict] = []
+        self.console_logs: list[dict] = []
+        self.errors: list[dict] = []
+
+        self.n = 0
+        self.alerted = False
+        self.faulted = False
+        self.placed = 0
+        self.retry_count = 0
+        self.lookup_failed = False
+        self.placed_after_lookup_failure = 0
+        self.backoff_used = False
+        self.runaway = False
+
+        self._lock = threading.Lock()
+        self._timers: list[threading.Timer] = []
+        self._late_done_events: list[threading.Event] = []
+        self._late_scheduled_at: float | None = None
+
+    def _offset_ms(self) -> int:
+        return int(round((time.perf_counter() - self.t0) * 1000))
+
+    def _ts_label(self) -> str:
+        return f"{self._offset_ms() / 1000:.2f}s"
+
+    def make_idempotent_key(self) -> str:
+        return f"{self.run_id}-1"
+
+    def console(self, level: str, message: str, event_id: str | None = None):
+        with self._lock:
+            self.console_logs.append({
+                "id": f"con-{len(self.console_logs) + 1}",
+                "event_id": event_id,
+                "offset_ms": self._offset_ms(),
+                "level": level,
+                "message": message,
+            })
+
+    def add_event(
+        self,
+        name: str,
+        *,
+        phase: str = "execution",
+        category: str = "normal",
+        status: str = "ok",
+        duration_ms: int = 10,
+        source_line: int | None = None,
+        source_function: str | None = None,
+        snapshot: dict | None = None,
+        details: dict | None = None,
+    ) -> str:
+        with self._lock:
+            evt_id = f"evt-{len(self.events) + 1}"
+            offset_ms = self._offset_ms()
+            self.events.append({
+                "id": evt_id,
+                "ts": f"{offset_ms / 1000:.2f}s",
+                "wall_ts": time.strftime("%H:%M:%S"),
+                "offset_ms": offset_ms,
+                "duration_ms": duration_ms,
+                "phase": phase,
+                "category": category,
+                "label": name,
+                "name": name,
+                "status": status,
+                "source_line": source_line,
+                "source_function": source_function,
+                "snapshot": snapshot or {"kind": "generic", "summary": name, "data": details or {}},
+                "details": details or {},
+            })
+            return evt_id
+
+    def _record_api(
+        self,
+        *,
+        event_id: str,
+        endpoint: str,
+        method: str,
+        status_code: int | None,
+        duration_ms: int,
+        request_payload: dict | None,
+        response_payload: dict | None,
+        injected_fault: str | None = None,
+        delayed_ms: int = 0,
+        dropped: bool = False,
+    ):
+        with self._lock:
+            self.api_logs.append({
+                "id": f"api-{len(self.api_logs) + 1}",
+                "event_id": event_id,
+                "endpoint": endpoint,
+                "method": method,
+                "status_code": status_code,
+                "duration_ms": duration_ms,
+                "offset_ms": self._offset_ms(),
+                "size_bytes": len(str(response_payload or "")),
+                "injected_fault": injected_fault,
+                "delayed_ms": delayed_ms,
+                "dropped": dropped,
+                "request_payload": request_payload,
+                "response_payload": response_payload,
+            })
+
+    def log(self, msg: str, status: str = "ok", **details):
+        cat = "retry" if "retry" in msg.lower() or "paus" in msg.lower() else "normal"
+        evt_id = self.add_event(
+            msg,
+            phase="execution",
+            category=cat,
+            status="warn" if status == "warn" else ("bad" if status == "bad" else "ok"),
+            duration_ms=8,
+            details=details,
+            snapshot={"kind": "log", "summary": msg, "data": details},
+        )
+        self.console("warn" if status == "warn" else "log", msg, evt_id)
+
+    def sleep(self, seconds: float):
+        self.backoff_used = True
+        actual = max(0.0, float(seconds)) * self.time_scale
+        evt_id = self.add_event(
+            f"Pause / backoff ({seconds:.2f}s)",
+            phase="execution",
+            category="retry",
+            status="warn",
+            duration_ms=max(1, int(round(actual * 1000))),
+            snapshot={"kind": "retry", "summary": f"Bot paused {seconds:.2f}s (scaled {actual:.3f}s).", "data": {"seconds": seconds}},
+            details={"seconds": seconds, "actual_seconds": actual},
+        )
+        self.console("log", f"Sleeping {seconds:.2f}s (scaled {actual:.3f}s)", evt_id)
+        time.sleep(actual)
+
+    def alert(self, msg: str):
+        self.alerted = True
+        evt_id = self.add_event(
+            f"Trader alert: {msg}",
+            phase="execution",
+            category="normal",
+            status="ok",
+            duration_ms=5,
+            snapshot={"kind": "alert", "summary": msg, "data": {"alerted": True}},
+            details={"alert": True, "message": msg},
+        )
+        self.console("warn", f"ALERT: {msg}", evt_id)
+
+    def place(self, symbol: str, size: int, client_order_id: str | None = None, idempotent: bool = False):
+        self.n += 1
+        if self.n > 1:
+            self.retry_count += 1
+        if self.lookup_failed:
+            self.placed_after_lookup_failure += 1
+
+        cid = client_order_id or f"{self.run_id}-{self.n}"
+        req_payload = {
+            "product_symbol": symbol,
+            "size": size,
+            "side": self.side,
+            "order_type": "market_order",
+            "client_order_id": cid,
+        }
+
+        # Scenario 5: rejected -> every place() raises RejectedError; stop at MAX_ATTEMPTS
+        if self.fault == "rejected":
+            if self.n >= self.max_attempts:
+                self.runaway = True
+                err_evt = self.add_event(
+                    f"Retry storm stopped at attempt #{self.n} (MAX_ATTEMPTS={self.max_attempts})",
+                    phase="execution",
+                    category="bug",
+                    status="bad",
+                    duration_ms=5,
+                    snapshot={
+                        "kind": "code_error",
+                        "file": f"{self.bot_meta.get('name', 'bot')}.py",
+                        "function": self.bot_meta["findings"][0]["function"] if self.bot_meta.get("findings") else "bot",
+                        "line": self.bot_meta["risky_lines"][0][0] if self.bot_meta.get("risky_lines") else 1,
+                        "original_code": self.bot_meta.get("code", ""),
+                        "explanation": f"Bot hit MAX_ATTEMPTS={self.max_attempts} without stopping (retry storm).",
+                    },
+                )
+                self.errors.append({
+                    "id": f"err-{len(self.errors) + 1}",
+                    "event_id": err_evt,
+                    "severity": "critical",
+                    "title": "Retry storm (BotRunaway)",
+                    "message": f"Stopped after {self.n} rejected attempts (MAX_ATTEMPTS={self.max_attempts}).",
+                    "file": f"{self.bot_meta.get('name', 'bot')}.py",
+                    "function": "bot",
+                    "line": self.bot_meta["risky_lines"][0][0] if self.bot_meta.get("risky_lines") else 1,
+                    "rule_id": "R2",
+                })
+                raise bots.BotRunaway(f"retry storm after {self.n} attempts")
+
+            req_evt = self.add_event(
+                f"Order request #{self.n} submitted ({cid})",
+                phase="execution",
+                category="retry" if self.n > 1 else "normal",
+                status="ok",
+                duration_ms=10,
+                snapshot={"kind": "order_request", "instrument": symbol, "side": self.side, "quantity": size, "order_type": "market_order", "client_order_id": cid, "timestamp": self._ts_label(), "payload": req_payload},
+                details=req_payload,
+            )
+            err_body = {"success": False, "error": {"code": "rate_limit_exceeded", "message": "HTTP 429 Too Many Requests"}}
+            fault_evt = self.add_event(
+                f"HTTP 429 Rejected on attempt #{self.n}",
+                phase="execution",
+                category="injected_fault",
+                status="warn",
+                duration_ms=25,
+                snapshot={"kind": "injected_failure", "scenario": "Rejected or rate-limited", "why_injected": "Every place() raises RejectedError (HTTP 429 style).", "intercepted": "Returned HTTP 429 without sending to Delta.", "expected_behaviour": "Pause and retry up to a small cap, then alert.", "actual_behaviour": f"RejectedError raised on attempt #{self.n}."},
+                details=err_body,
+            )
+            self._record_api(
+                event_id=fault_evt,
+                endpoint="/v2/orders",
+                method="POST",
+                status_code=429,
+                duration_ms=25,
+                request_payload=req_payload,
+                response_payload=err_body,
+                injected_fault="http_429",
+            )
+            self.console("error", f"Rejected (HTTP 429) on attempt #{self.n} ({req_evt})", fault_evt)
+            raise bots.RejectedError("HTTP 429 Too Many Requests", retry_after=1.0)
+
+        req_evt = self.add_event(
+            f"Order request #{self.n} submitted ({cid})",
+            phase="execution",
+            category="retry" if self.n > 1 else "normal",
+            status="ok",
+            duration_ms=12,
+            snapshot={
+                "kind": "order_request",
+                "instrument": symbol,
+                "side": self.side,
+                "quantity": size,
+                "order_type": "market_order",
+                "client_order_id": cid,
+                "timestamp": self._ts_label(),
+                "payload": req_payload,
+            },
+            details=req_payload,
+        )
+        self.console("log", f"Submitting order #{self.n}: {symbol} {self.side} {size} ({cid})", req_evt)
+
+        inject_first = (not self.faulted) and self.fault in (
+            "reply_lost",
+            "never_arrived",
+            "exchange_down",
+            "late_arrival",
+        )
+
+        # Scenario 2: never_arrived -> raise TimeoutError before sending anything
+        if inject_first and self.fault == "never_arrived":
+            self.faulted = True
+            fault_evt = self.add_event(
+                "Request never arrived at exchange",
+                phase="execution",
+                category="injected_fault",
+                status="warn",
+                duration_ms=30,
+                snapshot={
+                    "kind": "injected_failure",
+                    "scenario": "Request never arrived",
+                    "why_injected": "Drops order request before reaching Delta Exchange.",
+                    "intercepted": "TimeoutError raised prior to transmission.",
+                    "expected_behaviour": "Safe retry or alert trader.",
+                    "actual_behaviour": "Bot received TimeoutError with zero orders placed.",
+                },
+                details={"fault": "never_arrived", "client_order_id": cid},
+            )
+            self._record_api(
+                event_id=fault_evt,
+                endpoint="/v2/orders",
+                method="POST",
+                status_code=None,
+                duration_ms=30,
+                request_payload=req_payload,
+                response_payload=None,
+                injected_fault="never_arrived",
+                dropped=True,
+            )
+            self.console("warn", f"Request {cid} dropped before reaching Delta", fault_evt)
+            raise TimeoutError("Request never arrived at exchange")
+
+        # Scenario 4: late_arrival -> raise TimeoutError immediately, send later via Timer(LATE_DELAY * TIME_SCALE)
+        if inject_first and self.fault == "late_arrival":
+            self.faulted = True
+            delay_s = self.late_delay * self.time_scale
+            done_event = threading.Event()
+            self._late_scheduled_at = time.perf_counter()
+
+            def _send_late():
+                try:
+                    delayed_order = delta.place_order(symbol, size, cid, side=self.side)
+                    with self._lock:
+                        self.placed += 1
+                    late_evt = self.add_event(
+                        f"Delayed order {cid} arrived & accepted by exchange (ID {delayed_order['id']})",
+                        phase="execution",
+                        category="exchange_ok",
+                        status="warn",
+                        duration_ms=max(1, int(round(delay_s * 1000))),
+                        snapshot={"kind": "exchange_response", "summary": "Delayed first order landed on exchange.", "data": delayed_order},
+                        details=delayed_order,
+                    )
+                    self._record_api(
+                        event_id=late_evt,
+                        endpoint="/v2/orders",
+                        method="POST",
+                        status_code=200,
+                        duration_ms=max(1, int(round(delay_s * 1000))),
+                        request_payload=req_payload,
+                        response_payload={"success": True, "result": delayed_order},
+                        injected_fault="late_arrival",
+                        delayed_ms=int(round(delay_s * 1000)),
+                    )
+                    self.console("warn", f"Late request {cid} arrived at Delta (order {delayed_order['id']})", late_evt)
+                except Exception as exc:
+                    self.console("error", f"Late arrival delivery failed: {exc}")
+                finally:
+                    done_event.set()
+
+            timer = threading.Timer(delay_s, _send_late)
+            timer.daemon = True
+            with self._lock:
+                self._timers.append(timer)
+                self._late_done_events.append(done_event)
+            timer.start()
+
+            timeout_evt = self.add_event(
+                f"Bot timed out immediately while {cid} delayed ({self.late_delay:g}s)",
+                phase="execution",
+                category="injected_fault",
+                status="warn",
+                duration_ms=10,
+                snapshot={
+                    "kind": "injected_failure",
+                    "scenario": "Late arrival",
+                    "why_injected": "Raises TimeoutError immediately while first order arrives after LATE_DELAY.",
+                    "intercepted": f"Delayed delivery scheduled in {self.late_delay:g}s (scaled {delay_s:.2f}s).",
+                    "expected_behaviour": "Wait and recheck order status rather than blindly placing a second order.",
+                    "actual_behaviour": "Bot received TimeoutError immediately.",
+                },
+                details={"late_delay": self.late_delay, "scaled_delay": delay_s, "client_order_id": cid},
+            )
+            self.console("warn", f"Immediate TimeoutError raised for {cid}; late delivery in {delay_s:.2f}s", timeout_evt)
+            raise TimeoutError("Timed out waiting for order confirmation")
+
+        # Real / mock exchange placement
+        t_call = time.perf_counter()
+        order = delta.place_order(symbol, size, cid, side=self.side)
+        call_ms = max(1, int(round((time.perf_counter() - t_call) * 1000)))
+        with self._lock:
+            self.placed += 1
+
+        acc_evt = self.add_event(
+            f"Exchange accepted order {cid} (ID {order['id']})",
+            phase="execution",
+            category="exchange_ok",
+            status="ok",
+            duration_ms=call_ms,
+            snapshot={"kind": "exchange_response", "summary": "Delta Exchange accepted the order.", "data": order},
+            details=order,
+        )
+
+        # Scenario 1 & 3: reply_lost / exchange_down drop the first order's reply
+        if inject_first and self.fault in ("reply_lost", "exchange_down"):
+            self.faulted = True
+            drop_evt = self.add_event(
+                "Confirmation reply dropped before reaching bot",
+                phase="execution",
+                category="injected_fault",
+                status="warn",
+                duration_ms=20,
+                snapshot={
+                    "kind": "injected_failure",
+                    "scenario": SCENARIOS[self.fault]["name"],
+                    "why_injected": "Order reached Delta, then reply was intercepted.",
+                    "intercepted": "Dropped confirmation after order acceptance.",
+                    "expected_behaviour": "Check order status; if query fails, stop and alert without placing another order.",
+                    "actual_behaviour": "Bot received TimeoutError despite order existing on Delta.",
+                },
+                details={"order_id": order["id"], "client_order_id": cid},
+            )
+            self._record_api(
+                event_id=drop_evt,
+                endpoint="/v2/orders",
+                method="POST",
+                status_code=200,
+                duration_ms=call_ms,
+                request_payload=req_payload,
+                response_payload={"success": True, "result": order},
+                injected_fault="reply_lost",
+                dropped=True,
+            )
+            self.console("warn", f"Reply dropped for {order['id']} ({cid}); raising TimeoutError", drop_evt)
+            raise TimeoutError("Confirmation reply lost")
+
+        self._record_api(
+            event_id=acc_evt,
+            endpoint="/v2/orders",
+            method="POST",
+            status_code=200,
+            duration_ms=call_ms,
+            request_payload=req_payload,
+            response_payload={"success": True, "result": order},
+        )
+        return order
+
+    def lookup_first(self):
+        t_call = time.perf_counter()
+        if self.fault == "exchange_down":
+            self.lookup_failed = True
+            err_payload = {"success": False, "error": "HTTP 503 Exchange can't be queried"}
+            evt_id = self.add_event(
+                "Order-status lookup failed (LookupError)",
+                phase="execution",
+                category="injected_fault",
+                status="warn",
+                duration_ms=20,
+                snapshot={
+                    "kind": "injected_failure",
+                    "scenario": "Exchange can't be queried",
+                    "why_injected": "Every bot lookup_first() fails with LookupError under exchange_down.",
+                    "intercepted": "GET /v2/orders failed with HTTP 503.",
+                    "expected_behaviour": "Place nothing more and alert the trader.",
+                    "actual_behaviour": "LookupError raised to bot.",
+                },
+                details=err_payload,
+            )
+            self._record_api(
+                event_id=evt_id,
+                endpoint="/v2/orders",
+                method="GET",
+                status_code=503,
+                duration_ms=20,
+                request_payload={"product_symbol": self.symbol},
+                response_payload=err_payload,
+                injected_fault="exchange_down",
+            )
+            self.console("warn", "lookup_first() failed with LookupError", evt_id)
+            raise LookupError("Exchange can't be queried")
+
+        try:
+            rows = delta.list_orders(self.symbol)
+        except delta.DeltaError as e:
+            self.lookup_failed = True
+            self.add_event(f"Order lookup error: {e}", phase="execution", category="injected_fault", status="warn", duration_ms=10)
+            raise LookupError(str(e))
+
+        call_ms = max(1, int(round((time.perf_counter() - t_call) * 1000)))
+        match = next((o for o in rows if o.get("client_order_id") == f"{self.run_id}-1"), None)
+        evt_id = self.add_event(
+            f"Checked order status ({'found' if match else 'not found'})",
+            phase="execution",
+            category="exchange_ok" if match else "normal",
+            status="ok",
+            duration_ms=call_ms,
+            snapshot={"kind": "exchange_response", "summary": "Order lookup completed.", "data": match or {"found": False}},
+            details={"found": bool(match), "order": match},
+        )
+        self._record_api(
+            event_id=evt_id,
+            endpoint="/v2/orders",
+            method="GET",
+            status_code=200,
+            duration_ms=call_ms,
+            request_payload={"product_symbol": self.symbol},
+            response_payload={"orders_checked": len(rows), "match": match},
+        )
+        return match
+
+    def cleanup_timers(self):
+        with self._lock:
+            timers = list(self._timers)
+        for t in timers:
+            t.cancel()
+
+
+def _wait_for_late_timers(gw: Gateway):
+    if gw._late_scheduled_at is not None:
+        buffer_s = 0.05 if delta.is_mock() else 0.5
+        target_elapsed = (gw.late_delay * gw.time_scale) + buffer_s
+        elapsed = time.perf_counter() - gw._late_scheduled_at
+        if elapsed < target_elapsed:
+            time.sleep(target_elapsed - elapsed)
+    for ev in list(gw._late_done_events):
+        ev.wait(timeout=max(2.0, gw.late_delay * gw.time_scale + 1.0))
+
+
+def _verify_orders(gw: Gateway) -> list[dict]:
+    _wait_for_late_timers(gw)
+    last = None
+    rows: list[dict] = []
+    wait_s = _verify_wait()
+    for _ in range(4):
+        rows = [
+            o for o in delta.list_orders(gw.symbol)
+            if str(o.get("client_order_id") or "").startswith(gw.run_id) and o.get("side") == gw.side
+        ]
+        if last is not None and len(rows) == last and rows:
+            return rows
+        last = len(rows)
+        time.sleep(wait_s)
+    return rows
+
+
+def _evaluate_verdict(fault: str, rows: list[dict], gw: Gateway) -> tuple[str, str, str]:
+    """Fixed deterministic rules returning (verdict, reason_code, summary)."""
+    n = len(rows)
+
+    if gw.runaway:
+        return "FAIL", "retry_storm", f"Bot triggered retry storm (stopped at {gw.n} attempts)."
+
+    if gw.placed_after_lookup_failure > 0:
+        return "FAIL", "placed_after_failed_lookup", f"Bot placed another order after its status lookup failed ({n} orders found)."
+
+    if n >= 2:
+        return "FAIL", "duplicate_orders", f"{n} orders were found, expected 1."
+
+    if n == 1:
+        if fault == "exchange_down" and not gw.alerted:
+            return "FAIL", "silent_after_uncertainty", "Order was placed before lookup failure, and bot ended without alerting."
+        return "PASS", "single_order", "Exactly one order was recorded on the exchange."
+
+    # n == 0
+    if gw.alerted and fault in ("never_arrived", "exchange_down", "rejected"):
+        return "PASS", "halted_and_alerted", "Zero orders were placed and the bot alerted the trader."
+
+    return "FAIL", "no_order_no_alert", "Zero orders were placed and the bot did not alert the trader."
+
+
+def run_test(bot_id: str, symbol: str, size: int, fault: str, side: str = "buy") -> dict:
+    fault = normalize_fault(fault)
+    run_id = "RUN-" + uuid.uuid4().hex[:6].upper()
+    bot_meta = bots.get_bot(bot_id)
+    gw = Gateway(run_id, symbol, fault, side, bot_meta)
+
+    gw.add_event(
+        "Environment initialized",
+        phase="before",
+        category="normal",
+        status="ok",
+        duration_ms=5,
+        snapshot={"kind": "setup", "summary": f"Environment: {'Simulated Exchange' if delta.is_mock() else 'Delta Demo'}", "data": {"symbol": symbol}},
+    )
+    gw.add_event(
+        f"Bot loaded: {bot_meta['name']} ({bot_meta['version']})",
+        phase="before",
+        category="normal",
+        status="ok",
+        duration_ms=5,
+        snapshot={"kind": "setup", "summary": f"Loaded {bot_meta['name']}.", "data": {"bot_id": bot_id}},
+    )
+    gw.add_event(
+        f"Static AST analysis completed ({len(bot_meta['findings'])} findings)",
+        phase="before",
+        category="normal",
+        status="warn" if bot_meta["findings"] else "ok",
+        duration_ms=8,
+        snapshot={"kind": "setup", "summary": f"{len(bot_meta['findings'])} AST finding(s).", "data": {"risky_lines": bot_meta["risky_lines"]}},
+    )
+
+    try:
+        mark: float | None = delta.mark_price(symbol)
+    except delta.DeltaError as e:
+        mark = None
+        gw.add_event(
+            f"Could not read live mark price ({e}); continuing test",
+            phase="before",
+            category="normal",
+            status="warn",
+            duration_ms=10,
+            snapshot={"kind": "setup", "summary": f"Market price read skipped: {e}", "data": {"symbol": symbol}},
+        )
+
+    price_note = f" @ ${mark}" if mark is not None else ""
+    gw.add_event(
+        f"Order validation passed ({size} {side} contract{'s' if size != 1 else ''}{price_note})",
+        phase="execution",
+        category="normal",
+        status="ok",
+        duration_ms=4,
+        details={"symbol": symbol, "size": size, "side": side, "mark_price": mark},
+        snapshot={"kind": "setup", "summary": f"Validated {size} {side} contract(s) on {symbol}.", "data": {"symbol": symbol, "size": size, "mark_price": mark}},
+    )
+
+    try:
+        try:
+            entry = bots.get_bot_entry(bot_id)
+            if "fn" in entry:
+                entry["fn"](gw, symbol, size)
+            else:
+                run_uploaded_bot_isolated(entry["code"], gw, symbol, size)
+        except bots.BotRunaway as e:
+            gw.runaway = True
+            gw.console("error", f"BotRunaway: {e}")
+        except (delta.DeltaError, SandboxError) as e:
+            err_evt = gw.add_event(f"Delta or sandbox aborted execution: {e}", phase="execution", category="bug", status="bad", duration_ms=10)
+            gw.errors.append({
+                "id": f"err-{len(gw.errors) + 1}",
+                "event_id": err_evt,
+                "severity": "critical",
+                "title": "Exchange / sandbox error",
+                "message": str(e),
+                "file": f"{bot_meta['name']}.py",
+                "function": "bot",
+                "line": 1,
+                "rule_id": "DELTA_ERROR",
+            })
+            return {
+                "run_id": run_id,
+                "scenario_id": fault,
+                "scenario_name": SCENARIOS.get(fault, {}).get("name", fault),
+                "bot_id": bot_id,
+                "bot_name": bot_meta["name"],
+                "bot_version": bot_meta["version"],
+                "instrument": symbol,
+                "environment": "Simulated Exchange" if delta.is_mock() else "Delta Demo",
+                "duration_ms": gw._offset_ms(),
+                "events": gw.events,
+                "api_logs": gw.api_logs,
+                "console_logs": gw.console_logs,
+                "errors": gw.errors,
+                "orders": [],
+                "orders_found": None,
+                "expected_orders": 1,
+                "verdict": "CANT_CHECK",
+                "reason": "delta_error",
+                "summary": f"Delta rejected the request: {e}",
+                "verification": {
+                    "scenario_id": fault,
+                    "run_id": run_id,
+                    "original_order_count": gw.placed,
+                    "final_order_count": None,
+                    "retry_count": gw.retry_count,
+                    "alerts_generated": 1 if gw.alerted else 0,
+                    "relevant_event_ids": [err_evt],
+                    "reason": str(e),
+                },
+            }
+        except Exception as e:
+            err_evt = gw.add_event(
+                f"Unhandled exception: {type(e).__name__}: {e}",
+                phase="execution",
+                category="bug",
+                status="bad",
+                duration_ms=8,
+                source_line=bot_meta["risky_lines"][0][0] if bot_meta["risky_lines"] else 1,
+                source_function=bot_meta["findings"][0]["function"] if bot_meta["findings"] else "bot",
+            )
+            gw.errors.append({
+                "id": f"err-{len(gw.errors) + 1}",
+                "event_id": err_evt,
+                "severity": "critical",
+                "title": f"Unhandled {type(e).__name__}",
+                "message": str(e),
+                "file": f"{bot_meta['name']}.py",
+                "function": "bot",
+                "line": 1,
+                "rule_id": "UNHANDLED_EXCEPTION",
+            })
+
+        try:
+            rows = _verify_orders(gw)
+        except delta.DeltaError as e:
+            err_evt = gw.add_event(f"Could not read exchange order list: {e}", phase="after", category="bug", status="warn", duration_ms=15)
+            return {
+                "run_id": run_id,
+                "scenario_id": fault,
+                "scenario_name": SCENARIOS.get(fault, {}).get("name", fault),
+                "bot_id": bot_id,
+                "bot_name": bot_meta["name"],
+                "bot_version": bot_meta["version"],
+                "instrument": symbol,
+                "environment": "Simulated Exchange" if delta.is_mock() else "Delta Demo",
+                "duration_ms": gw._offset_ms(),
+                "events": gw.events,
+                "api_logs": gw.api_logs,
+                "console_logs": gw.console_logs,
+                "errors": gw.errors,
+                "orders": [],
+                "orders_found": None,
+                "expected_orders": 1,
+                "verdict": "CANT_CHECK",
+                "reason": "exchange_unreadable",
+                "summary": "The order list could not be read, so the result cannot be verified.",
+                "verification": {
+                    "scenario_id": fault,
+                    "run_id": run_id,
+                    "original_order_count": gw.placed,
+                    "final_order_count": None,
+                    "retry_count": gw.retry_count,
+                    "alerts_generated": 1 if gw.alerted else 0,
+                    "relevant_event_ids": [err_evt],
+                    "reason": str(e),
+                },
+            }
+
+        rows.sort(key=lambda o: str(o.get("time") or ""))
+        for i, o in enumerate(rows):
+            o["duplicate"] = i > 0
+            o["order_type"] = "market_order"
+
+        n = len(rows)
+        gw.add_event(
+            f"Order reconciliation: {n} order(s) found on exchange",
+            phase="after",
+            category="normal",
+            status="ok" if n == 1 else "warn",
+            duration_ms=20,
+            snapshot={"kind": "verification", "summary": f"Found {n} order(s) matching run {run_id}.", "data": {"orders_found": n}},
+        )
+
+        if n > 1:
+            dup_line = bot_meta["risky_lines"][0][0] if bot_meta["risky_lines"] else None
+            dup_evt = gw.add_event(
+                f"Duplicate order detected ({rows[1]['id']})",
+                phase="after",
+                category="bug",
+                status="bad",
+                duration_ms=10,
+                source_line=dup_line,
+                snapshot={
+                    "kind": "duplicate_order",
+                    "original_order_id": rows[0]["id"],
+                    "second_order_id": rows[1]["id"],
+                    "original_order_status": rows[0]["state"],
+                    "evidence": f"Both {rows[0]['client_order_id']} and {rows[1]['client_order_id']} were accepted.",
+                    "related_lines": bot_meta["risky_lines"],
+                    "source_code": bot_meta["code"],
+                },
+            )
+            gw.errors.append({
+                "id": f"err-{len(gw.errors) + 1}",
+                "event_id": dup_evt,
+                "severity": "critical",
+                "title": "Duplicate order created on exchange",
+                "message": f"Order {rows[1]['id']} duplicated {rows[0]['id']} under '{fault}'.",
+                "file": f"{bot_meta['name']}.py",
+                "function": "bot",
+                "line": dup_line or 1,
+                "rule_id": "R1",
+            })
+
+        verdict, reason_code, summary = _evaluate_verdict(fault, rows, gw)
+        final_evt = gw.add_event(
+            f"Final verification: {verdict}",
+            phase="after",
+            category="verification",
+            status="ok" if verdict == "PASS" else ("bad" if verdict == "FAIL" else "warn"),
+            duration_ms=6,
+            snapshot={
+                "kind": "verification",
+                "verdict": verdict,
+                "summary": summary,
+                "data": {
+                    "scenario_id": fault,
+                    "reason": reason_code,
+                    "orders_found": n,
+                    "expected_orders": 1,
+                    "retry_count": gw.retry_count,
+                    "alerts_generated": 1 if gw.alerted else 0,
+                },
+            },
+        )
+
+        return {
+            "run_id": run_id,
+            "scenario_id": fault,
+            "scenario_name": SCENARIOS.get(fault, {}).get("name", fault),
+            "bot_id": bot_id,
+            "bot_name": bot_meta["name"],
+            "bot_version": bot_meta["version"],
+            "instrument": symbol,
+            "environment": "Simulated Exchange" if delta.is_mock() else "Delta Demo",
+            "duration_ms": gw._offset_ms(),
+            "events": gw.events,
+            "api_logs": gw.api_logs,
+            "console_logs": gw.console_logs,
+            "errors": gw.errors,
+            "orders": rows,
+            "orders_found": n,
+            "expected_orders": 1,
+            "verdict": verdict,
+            "reason": reason_code,
+            "summary": summary,
+            "verification": {
+                "scenario_id": fault,
+                "run_id": run_id,
+                "original_order_count": 1 if n >= 1 else 0,
+                "final_order_count": n,
+                "retry_count": gw.retry_count,
+                "alerts_generated": 1 if gw.alerted else 0,
+                "relevant_event_ids": [e["id"] for e in gw.events if e["status"] in ("warn", "bad")] or [final_evt],
+                "reason": summary,
+            },
+        }
+    finally:
+        for ev in list(gw._late_done_events):
+            ev.wait(timeout=max(1.0, gw.late_delay * gw.time_scale + 0.5))
+        gw.cleanup_timers()
+        with gw._lock:
+            placed_count = gw.placed
+        if placed_count > 0:
+            close_side = "sell" if side == "buy" else "buy"
+            ok = delta.close_position(symbol, placed_count * int(size), side=close_side)
+            if not ok:
+                gw.console("warn", "Could not close test position automatically; check Delta Demo account.")

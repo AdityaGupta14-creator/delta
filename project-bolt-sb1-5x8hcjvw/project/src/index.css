@@ -1,0 +1,154 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* Single accent colour variable — change here to retheme interactive highlights */
+  --accent: #f97316;
+  --accent-hover: color-mix(in srgb, var(--accent) 88%, #ffffff);
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 46%, transparent);
+  --accent-glow: color-mix(in srgb, var(--accent) 32%, transparent);
+
+  /* Verdict & status tokens */
+  --pass: #22c55e;
+  --pass-soft: rgba(34, 197, 94, 0.13);
+  --pass-border: rgba(34, 197, 94, 0.36);
+
+  --fail: #ef4444;
+  --fail-soft: rgba(239, 68, 68, 0.13);
+  --fail-border: rgba(239, 68, 68, 0.38);
+
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.14);
+  --warn-border: rgba(245, 158, 11, 0.38);
+
+  /* Fonts */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #090b0f;
+  --surface: #11151b;
+  --surface-elevated: #171c24;
+  --surface-code: #0c1015;
+  --border: #232a35;
+  --border-strong: #323d4c;
+  --text: #f3f5f8;
+  --text-secondary: #c4ccd6;
+  --text-muted: #909ba9;
+  --pass-text: #4ade80;
+  --fail-text: #f87171;
+  --warn-text: #fbbf24;
+  --accent-text: #ffffff;
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f4f6f9;
+  --surface: #ffffff;
+  --surface-elevated: #eef1f5;
+  --surface-code: #f8fafc;
+  --border: #dce1ea;
+  --border-strong: #bfc7d4;
+  --text: #111827;
+  --text-secondary: #374151;
+  --text-muted: #525d6d;
+  --pass: #16a34a;
+  --pass-soft: rgba(22, 163, 74, 0.1);
+  --pass-border: rgba(22, 163, 74, 0.36);
+  --pass-text: #15803d;
+  --fail: #dc2626;
+  --fail-soft: rgba(220, 38, 38, 0.1);
+  --fail-border: rgba(220, 38, 38, 0.36);
+  --fail-text: #b91c1c;
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.11);
+  --warn-border: rgba(217, 119, 6, 0.36);
+  --warn-text: #b45309;
+  --accent-text: #ffffff;
+}
+
+html,
+body,
+#root {
+  height: 100dvh;
+  max-height: 100dvh;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  background-color: var(--bg);
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.font-code {
+  font-family: var(--font-mono);
+}
+
+*:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Custom thin scrollbars inside internal scrollable panels */
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+/* react-resizable-panels separator handles */
+[data-separator] {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--border);
+  transition: background-color 140ms ease;
+  outline: none;
+}
+
+[data-separator]:hover,
+[data-separator]:focus-visible,
+[data-separator][data-resize-handle-active] {
+  background-color: var(--accent);
+}
+
+[data-separator][aria-orientation='vertical'] {
+  width: 5px;
+  cursor: col-resize;
+}
+
+[data-separator][aria-orientation='horizontal'] {
+  height: 5px;
+  cursor: row-resize;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-separator] {
+    transition: none;
+  }
+}
