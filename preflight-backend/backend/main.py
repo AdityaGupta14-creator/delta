@@ -123,11 +123,21 @@ class RunReq(BaseModel):
     size: float
     fault: str
     side: str = "buy"
+    bot_name: str | None = None
+    bot_code: str | None = None
 
 
 class FixReq(BaseModel):
     run_id: str
     policy: str = ""
+    bot_id: str | None = None
+    bot_name: str | None = None
+    bot_code: str | None = None
+    symbol: str | None = None
+    size: float | None = None
+    fault: str | None = None
+    side: str | None = None
+    fix_code: str | None = None
 
 
 class AnalyzeReq(BaseModel):
@@ -329,6 +339,15 @@ def run(req: RunReq, request: Request):
     if block_msg:
         return blocked(block_msg, checks=checks)
 
+    ip = _client_ip(request)
+    if not bots.bot_exists(req.bot_id) and req.bot_code:
+        code_bytes = len(req.bot_code.encode("utf-8", errors="replace"))
+        if code_bytes <= _max_upload_bytes():
+            try:
+                bots.restore_uploaded_bot(req.bot_id, req.bot_name or "Uploaded bot", req.bot_code, owner_ip=ip)
+            except ValueError as e:
+                return blocked(str(e), checks=checks)
+
     fault_norm = engine.normalize_fault(req.fault)
     if not bots.bot_exists(req.bot_id) or fault_norm not in {*engine.SCENARIOS, "auto"}:
         return blocked("Unknown bot or failure scenario.", checks=checks)
@@ -351,16 +370,41 @@ def approve(req: FixReq, request: Request):
     _enforce_rate_limit(request)
     p = RUNS.get(req.run_id)
     if not p:
-        return blocked("That run was not found. Run the test again first.")
+        # Stateless fallback for serverless instances where original RUNS memory isn't shared
+        if req.bot_id and req.symbol and req.size is not None and req.fault:
+            if not bots.bot_exists(req.bot_id) and req.bot_code:
+                code_bytes = len(req.bot_code.encode("utf-8", errors="replace"))
+                if code_bytes <= _max_upload_bytes():
+                    try:
+                        bots.restore_uploaded_bot(req.bot_id, req.bot_name or "Uploaded bot", req.bot_code, owner_ip=_client_ip(request))
+                    except ValueError as e:
+                        return blocked(str(e))
+            if bots.bot_exists(req.bot_id):
+                p = {
+                    "bot_id": req.bot_id,
+                    "symbol": req.symbol,
+                    "size": int(req.size),
+                    "fault": engine.normalize_fault(req.fault),
+                    "side": (req.side or "buy").strip().lower(),
+                    "fix_policy": req.policy,
+                    "fix_code": req.fix_code,
+                }
+        if not p:
+            return blocked("That run was not found. Run the test again first.")
     requested_policy = (req.policy or p.get("fix_policy") or ai.default_policy_for(p["fault"], p["bot_id"])).strip()
     if requested_policy == "manual":
         return blocked("No safe automatic fix was available for this run.")
 
     custom_code = None
     if requested_policy == "custom_patch":
-        custom_code = p.get("fix_code")
+        custom_code = p.get("fix_code") or req.fix_code
         if not custom_code:
             return blocked("No validated custom patch is attached to this run.")
+        from sandbox import validate_safe_for_sandbox
+
+        ok, err = validate_safe_for_sandbox(custom_code)
+        if not ok:
+            return blocked(err or "Proposed custom patch failed sandbox validation.")
         target_policy = "custom_patch"
     else:
         target_policy = requested_policy

@@ -306,12 +306,14 @@ export function App() {
     setIsRetestReplay(false);
 
     try {
+      const uploadedMeta = uploadedCache[activeBotId] ?? uploadedBots.find((b) => b.id === activeBotId);
       const res = await runTestApi({
         bot_id: activeBotId,
         symbol: selectedSymbol,
         size: validSize,
         fault: selectedFault,
         side: selectedSide,
+        ...(uploadedMeta?.code ? { bot_name: uploadedMeta.name, bot_code: uploadedMeta.code } : {}),
       });
 
       if (res.checks) {
@@ -337,7 +339,7 @@ export function App() {
     } finally {
       setRunning(false);
     }
-  }, [navigateTo, recordRecentRun, selectedBotId, selectedFault, selectedSide, selectedSymbol, uploadedBots, validSize]);
+  }, [navigateTo, recordRecentRun, selectedBotId, selectedFault, selectedSide, selectedSymbol, uploadedBots, uploadedCache, validSize]);
 
   const handleApproveFix = async (runId: string, policy: string) => {
     if (!currentResult) return;
@@ -346,7 +348,18 @@ export function App() {
     const originalRun = currentResult;
 
     try {
-      const retestRes = await approveFixApi({ run_id: runId, policy });
+      const retestRes = await approveFixApi({
+        run_id: runId,
+        policy,
+        bot_id: originalRun.bot_id,
+        bot_name: originalRun.bot_name,
+        bot_code: originalRun.source?.code,
+        symbol: originalRun.instrument ?? selectedSymbol,
+        size: validSize ?? 1,
+        fault: originalRun.scenario_id ?? originalRun.fault ?? selectedFault,
+        side: selectedSide,
+        fix_code: originalRun.ai?.suggested_fix?.suggested_code ?? undefined,
+      });
       setBeforeRun(originalRun);
       setCurrentResult(retestRes);
       recordRecentRun(retestRes, originalRun);

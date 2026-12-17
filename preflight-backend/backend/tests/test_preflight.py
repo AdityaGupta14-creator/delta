@@ -709,3 +709,61 @@ def test_fix_validation_rejects_bad_patches_and_patches_custom_bot_minimally():
     res = fixer.generate_and_validate_fix("weird", {"name": "Weird", "kind": "uploaded", "code": unfixable, "findings": []}, {"verdict": "FAIL", "summary": "2 orders"}, "reply_lost", "BTCUSD", 1, "buy", None)
     assert res["no_safe_fix"] is True and res["policy"] == "manual"
     client.delete(f"/api/bots/{up['id']}")
+
+
+def test_vercel_asgi_entrypoint_and_stateless_serverless_recovery():
+    import importlib.util
+
+    root_dir = os.path.dirname(os.path.dirname(BACKEND_DIR))
+    index_path = os.path.join(root_dir, "api", "index.py")
+    spec = importlib.util.spec_from_file_location("vercel_api_index", index_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    v_client = TestClient(mod.app)
+    assert v_client.get("/api/health").json() == {"ok": True}
+
+    custom_code = (
+        "def stateless_bot(gw, symbol, size):\n"
+        "    try:\n"
+        "        return gw.place(symbol, size)\n"
+        "    except TimeoutError:\n"
+        "        return gw.place(symbol, size)\n"
+    )
+    up = client.post("/api/bots/upload", json={"name": "StatelessBot", "code": custom_code}).json()
+    # Simulate serverless cold start between upload and /api/run
+    bots.UPLOADED_BOTS.clear()
+    run_res = client.post(
+        "/api/run",
+        json={
+            "bot_id": up["id"],
+            "bot_name": "StatelessBot",
+            "bot_code": custom_code,
+            "symbol": "BTCUSD",
+            "size": 1,
+            "fault": "reply_lost",
+        },
+    ).json()
+    assert run_res["verdict"] == "FAIL" and run_res["orders_found"] == 2
+    fix = run_res["ai"]["suggested_fix"]
+    assert fix and not fix.get("no_safe_fix")
+
+    # Simulate serverless cold start between /api/run and /api/approve-fix
+    main.RUNS.clear()
+    bots.UPLOADED_BOTS.clear()
+    retest = client.post(
+        "/api/approve-fix",
+        json={
+            "run_id": run_res["run_id"],
+            "policy": fix["policy"],
+            "bot_id": up["id"],
+            "bot_name": "StatelessBot",
+            "bot_code": custom_code,
+            "symbol": "BTCUSD",
+            "size": 1,
+            "fault": "reply_lost",
+            "side": "buy",
+            "fix_code": fix["suggested_code"],
+        },
+    ).json()
+    assert retest["verdict"] == "PASS" and retest["orders_found"] == 1

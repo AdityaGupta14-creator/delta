@@ -2,6 +2,9 @@
   "name": "bot-preflight-test",
   "private": true,
   "version": "1.0.0",
+  "engines": {
+    "node": "22.x"
+  },
   "workspaces": [
     "project-bolt-sb1-5x8hcjvw/project"
   ],

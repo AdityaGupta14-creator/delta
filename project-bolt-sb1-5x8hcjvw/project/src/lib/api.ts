@@ -124,6 +124,8 @@ export function runTestApi(
     size: number;
     fault: string;
     side?: string;
+    bot_name?: string;
+    bot_code?: string;
   },
   signal?: AbortSignal,
 ): Promise<BackendRunResult> {
@@ -140,7 +142,18 @@ export function runTestApi(
 }
 
 export function approveFixApi(
-  payload: { run_id: string; policy: string },
+  payload: {
+    run_id: string;
+    policy: string;
+    bot_id?: string;
+    bot_name?: string;
+    bot_code?: string;
+    symbol?: string;
+    size?: number;
+    fault?: string;
+    side?: string;
+    fix_code?: string;
+  },
   signal?: AbortSignal,
 ): Promise<BackendRunResult> {
   if (isFrontendMockMode()) {

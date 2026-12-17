@@ -218,6 +218,35 @@ def delete_uploaded_bot(bot_id: str) -> bool:
     return False
 
 
+def restore_uploaded_bot(bot_id: str, name: str, code: str, owner_ip: str = "x") -> None:
+    """Re-hydrate an uploaded bot on a fresh serverless worker instance if absent."""
+    if bot_exists(bot_id):
+        return
+    from sandbox import detect_bot_entrypoint, validate_safe_for_sandbox
+
+    ok, err = validate_safe_for_sandbox(code)
+    if not ok:
+        raise ValueError(err or "Invalid Python bot code.")
+    entry_fn, adapter_mode = detect_bot_entrypoint(code)
+    _lru_put(
+        UPLOADED_BOTS,
+        bot_id,
+        {
+            "id": bot_id,
+            "name": (name or "").strip() or f"Uploaded Bot ({bot_id})",
+            "code": code,
+            "version": "Original v1.0",
+            "kind": "uploaded",
+            "parent_id": None,
+            "owner_ip": owner_ip,
+            "entry_function": entry_fn,
+            "adapter_mode": adapter_mode,
+            "line_count": len(code.splitlines()),
+        },
+        _max_uploaded_bots(),
+    )
+
+
 def create_bot_b_version(
     original_bot_id: str,
     target_policy: str = "wait_recheck",
