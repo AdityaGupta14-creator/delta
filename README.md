@@ -1,34 +1,35 @@
-# Bot Pre-Flight Test — Execution Inspector & Comparison Lab
+# Bot Pre-Flight Test
 
-A Playwright-Trace-Viewer-inspired developer testing environment for trading bots running against Delta Exchange Demo (testnet) and an isolated simulated gateway.
+Test what your Python trading bot does when an order goes wrong on Delta Exchange, before it risks real money.
 
-## Architecture
+## Project Structure
 
-- **Frontend (`src/`)**: React + Vite + TypeScript + Tailwind dark developer IDE layout:
-  - **Execution Inspector**: Top trace header, horizontal proportional execution timeline, left chronological `Actions | Metadata` sidebar, main `Event Inspector | Exchange Orders | AST & AI Fix` panel, and bottom `Events | API Logs | Network | Console | Errors | Source` debugging tabs.
-  - **Comparison Lab**: VS Code-style side-by-side Bot A vs Bot B code diff with clickable change explanations, side-by-side execution timelines across all 5 failure scenarios, metrics table, and final verdict.
-  - **Bot Upload**: Upload or paste custom `.py` bots analyzed via AST and executed in an isolated worker subprocess.
-- **Backend (`preflight-backend/backend/`)**: FastAPI + AST Analyzer + Isolated Subprocess Sandbox (`sandbox.py` / `sandbox_worker.py`) + Deterministic 5-Scenario Verification Engine (`engine.py`) + Delta Exchange Demo client (`delta.py`).
+- **Backend (`preflight-backend/backend/`)**: FastAPI server with deterministic Python AST analysis (`analysis.py`), pre-order checks (`precheck.py`), an isolated subprocess sandbox (`sandbox.py` / `sandbox_worker.py`), a 5-scenario fault-injecting gateway and deterministic verification engine (`engine.py`), Delta Exchange client (`delta.py`), and AI explanation layer (`ai.py`).
+- **Frontend (`project-bolt-sb1-5x8hcjvw/project/`)**: React + Vite + TypeScript + Tailwind fixed-height (`100dvh`) 4-page wizard (`1 Bot`, `2 Scenario`, `3 Test run`, `4 Result and fix`) using `react-resizable-panels` and `framer-motion`, hosted on port `5174`.
 
 ## Five Supported Failure Scenarios
 
-1. **Reply lost (`reply_lost`)**: Exchange accepts order, confirmation is dropped before reaching the bot.
-2. **Request never arrived (`request_never_arrived`)**: Order request is dropped before reaching the exchange.
-3. **Exchange can't be queried (`exchange_cant_be_queried`)**: Bot's order-status lookup fails (`LookupError` / HTTP 503).
-4. **Late arrival (`late_arrival`)**: First order is asynchronously delayed past the bot timeout, then arrives at the exchange.
-5. **Rejected or rate-limited (`rate_limited`)**: Exchange returns HTTP 429 Too Many Requests to test bounded retry & backoff.
+1. **Reply gets lost (`reply_lost`)**: Delta accepts the order, then the confirmation reply is dropped before reaching the bot.
+2. **Order never arrives (`never_arrived`)**: Request drops before reaching Delta.
+3. **Exchange can't be checked (`exchange_down`)**: Order-status lookup fails after an uncertain submission.
+4. **Order arrives late (`late_arrival`)**: The initial request arrives asynchronously after the bot's timeout window.
+5. **Order is rejected (`rejected`)**: Exchange returns HTTP 429 rate-limit errors.
 
 ## Running Locally
 
-1. **Backend**:
+1. **Backend (port `8000`)**:
    ```bash
    cd preflight-backend/backend
    pip install -r requirements.txt
+   cp .env.example .env
+   # Use Delta Demo (testnet) keys only, or set DELTA_MOCK=1 for in-memory development
    python -m uvicorn main:app --host 127.0.0.1 --port 8000
    ```
-2. **Frontend**:
+
+2. **Frontend (port `5174`)**:
    ```bash
+   cd project-bolt-sb1-5x8hcjvw/project
    npm install
    npm run dev
    ```
-   Open `http://localhost:5173`. Set `VITE_MOCK=true` only if running the UI without a backend.
+   Open `http://localhost:5174/`.

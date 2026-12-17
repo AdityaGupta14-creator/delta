@@ -9,7 +9,7 @@ FastAPI service that runs Python trading bots through a controlled fault-injecti
 ```bash
 pip install -r requirements.txt
 cp .env.example .env      # fill in demo keys and optional AI provider key
-uvicorn main:app --reload --port 8000
+uvicorn main:app --reload --port 8000 
 ```
 
 Run tests without exchange keys:
