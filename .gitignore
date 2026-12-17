@@ -17,6 +17,10 @@ __pycache__/
 .env.*
 !.env.example
 
+# Large market-trade CSV dumps
+*.csv
+futures-trades-monthly-BTCUSD-2026-12.csv/
+
 # Editor and OS files
 .vscode/
 .idea/

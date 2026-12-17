@@ -247,10 +247,11 @@ export function App() {
     return config.contracts.find((c) => c.symbol === selectedSymbol) ?? config.contracts[0] ?? null;
   }, [config, selectedSymbol]);
 
-  const connectionMode: 'demo' | 'sample' | 'connecting' | 'error' = useMemo(() => {
+  const connectionMode: 'demo' | 'csv' | 'sample' | 'connecting' | 'error' = useMemo(() => {
     if (isFrontendMockMode()) return 'sample';
     if (configLoading && !config) return 'connecting';
     if (configError && !config) return 'error';
+    if (config?.environment?.toLowerCase().includes('csv')) return 'csv';
     if (config?.mode === 'demo') return 'demo';
     return 'sample';
   }, [config, configError, configLoading]);

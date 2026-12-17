@@ -16,7 +16,7 @@ interface TopBarProps {
   currentPage: WizardPage;
   maxReachablePage: WizardPage;
   onSelectPage: (page: WizardPage) => void;
-  connectionMode: 'demo' | 'sample' | 'connecting' | 'error';
+  connectionMode: 'demo' | 'csv' | 'sample' | 'connecting' | 'error';
   priceSymbol: string;
   livePrice: number | null;
   priceError: string | null;
@@ -62,7 +62,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     return () => document.removeEventListener('mousedown', onDocClick);
   }, [popoverOpen]);
 
-  const isDemo = connectionMode === 'demo';
+  const isDemo = connectionMode === 'demo' || connectionMode === 'csv';
   const isError = connectionMode === 'error';
 
   return (
@@ -159,13 +159,15 @@ export const TopBar: React.FC<TopBarProps> = ({
               aria-hidden="true"
             />
             <span>
-              {isDemo
-                ? 'Connected to Delta demo exchange'
-                : isError
-                  ? 'Backend offline'
-                  : connectionMode === 'connecting'
-                    ? 'Connecting...'
-                    : 'Sample data'}
+              {connectionMode === 'csv'
+                ? 'Delta trade CSV data'
+                : isDemo
+                  ? 'Connected to Delta demo exchange'
+                  : isError
+                    ? 'Backend offline'
+                    : connectionMode === 'connecting'
+                      ? 'Connecting...'
+                      : 'Sample data'}
             </span>
           </div>
 

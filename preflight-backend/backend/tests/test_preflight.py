@@ -153,3 +153,40 @@ def test_auto_fault_and_rule_based_ai_fallback_and_approve_fix():
     assert fix_resp["block_reason"] is None
     assert fix_resp["verdict"] == "PASS"
     assert fix_resp["applied_policy"] == suggested_policy
+
+
+def test_csv_trade_replay_mode(monkeypatch, tmp_path):
+    import csv_data
+    import delta
+
+    csv_file = tmp_path / "BTCUSD_sample.csv"
+    csv_file.write_text(
+        "product_symbol,price,size,timestamp,buyer_role\n"
+        "BTCUSD,59589.00000000,10,2026-12-01 00:00:00.146351,taker\n"
+        "BTCUSD,59595.50000000,4,2026-12-01 00:00:01.722425,maker\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(delta, "MOCK", False)
+    monkeypatch.setenv("DELTA_MOCK", "0")
+    monkeypatch.setenv("DELTA_CSV_DIR", str(tmp_path))
+    monkeypatch.setenv("CSV_DEMO_BALANCE", "10000")
+    monkeypatch.setattr(csv_data, "_loaded_dir", None)
+    csv_data._tapes.clear()
+    csv_data._cursors.clear()
+
+    cfg = client.get("/api/config").json()
+    assert cfg["mode"] == "demo"
+    assert "CSV" in cfg["environment"]
+
+    px = client.get("/api/price/BTCUSD").json()
+    assert px["mark_price"] in (59589.0, 59595.5)
+
+    run_resp = client.post(
+        "/api/run",
+        json={"bot_id": "blind_retry", "symbol": "BTCUSD", "size": 1, "fault": "reply_lost"},
+    ).json()
+    assert run_resp["block_reason"] is None
+    assert run_resp["verdict"] == "FAIL"
+    assert run_resp["orders_found"] == 2
+    assert any(c["id"] == "balance" and c["status"] == "pass" for c in run_resp["checks"])

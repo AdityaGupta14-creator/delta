@@ -102,7 +102,7 @@ def config():
         raise HTTPException(502, str(e))
     return {
         "mode": "mock" if delta.is_mock() else "demo",
-        "environment": "Simulated Exchange" if delta.is_mock() else "Delta Demo",
+        "environment": "Delta Trade CSV Replay" if delta.is_csv_mode() else ("Simulated Exchange" if delta.is_mock() else "Delta Demo"),
         "ai_configured": ai.configured(),
         "max_size": MAX_SIZE,
         "bots": bots.list_selectable_bots(),

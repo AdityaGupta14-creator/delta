@@ -9,6 +9,8 @@ import time
 from urllib.parse import urlencode
 import requests
 
+import csv_data
+
 MOCK = os.getenv("DELTA_MOCK") == "1"
 BASE = os.getenv("DELTA_BASE_URL", "https://cdn-ind.testnet.deltaex.org")
 DATA = os.getenv("DELTA_DATA_URL") or BASE
@@ -20,6 +22,10 @@ class DeltaError(Exception):
 
 def is_mock() -> bool:
     return os.getenv("DELTA_MOCK") == "1" or MOCK
+
+
+def is_csv_mode() -> bool:
+    return not is_mock() and csv_data.is_configured()
 
 
 def _call(method, path, params=None, body=None, signed=False, base=None):
@@ -83,7 +89,7 @@ _cache: dict[str, dict] = {}
 def product(symbol: str):
     if symbol in _cache:
         return _cache[symbol]
-    if is_mock():
+    if is_mock() or is_csv_mode():
         if symbol not in _PRODUCTS:
             raise DeltaError("Unknown contract")
         p = dict(_PRODUCTS[symbol])
@@ -101,6 +107,12 @@ def mark_price(symbol: str) -> float:
     if is_mock():
         _PRICES[symbol] = _PRICES.get(symbol, 100.0) * (1 + (random.random() - 0.5) * 0.0006)
         return round(_PRICES[symbol], 2)
+    if is_csv_mode():
+        tick = csv_data.next_tick(symbol)
+        if tick is not None:
+            val = round(float(tick["price"]), 2)
+            _price_cache[symbol] = val
+            return val
     try:
         val = float(_call("GET", f"/v2/tickers/{symbol}", base=DATA)["mark_price"])
         _price_cache[symbol] = val
@@ -127,6 +139,8 @@ def available_balance() -> float | None:
     """Best-effort available margin balance; returns None if unreadable (never blocks)."""
     if is_mock():
         return None
+    if is_csv_mode():
+        return float(os.getenv("CSV_DEMO_BALANCE", "10000"))
     try:
         rows = _call("GET", "/v2/wallet/balances", signed=True) or []
         for row in rows:
@@ -140,16 +154,19 @@ def available_balance() -> float | None:
 
 
 def place_order(symbol: str, size: int, cid: str, side: str = "buy"):
-    if is_mock():
+    if is_mock() or is_csv_mode():
+        tick = csv_data.current_tick(symbol) if is_csv_mode() else None
+        fill_price = tick["price"] if tick else mark_price(symbol)
+        created = (tick["timestamp"] if tick and tick.get("timestamp") else time.strftime("%Y-%m-%dT%H:%M:%S"))
         with _lock:
             o = {
                 "id": random.randint(10**8, 10**9),
                 "client_order_id": cid,
                 "side": side,
                 "size": size,
-                "average_fill_price": str(mark_price(symbol)),
+                "average_fill_price": str(round(float(fill_price), 2)),
                 "state": "closed",
-                "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "created_at": created,
             }
             _orders.append(o)
             return _norm(o)
@@ -159,7 +176,7 @@ def place_order(symbol: str, size: int, cid: str, side: str = "buy"):
 
 def list_orders(symbol: str):
     """Open orders plus recent order history for one contract."""
-    if is_mock():
+    if is_mock() or is_csv_mode():
         with _lock:
             return [_norm(o) for o in _orders]
     pid = product(symbol)["id"]
@@ -173,7 +190,7 @@ def list_orders(symbol: str):
 
 def close_position(symbol: str, size: int, side: str = "sell"):
     """Best effort: flatten what the test placed so the demo account stays flat."""
-    if is_mock():
+    if is_mock() or is_csv_mode():
         return True
     try:
         body = {"product_symbol": symbol, "size": size, "side": side, "order_type": "market_order", "reduce_only": "true"}
