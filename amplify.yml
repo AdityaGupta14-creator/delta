@@ -1,0 +1,16 @@
+version: 1
+frontend:
+  phases:
+    preBuild:
+      commands:
+        - cd project-bolt-sb1-5x8hcjvw/project && npm ci
+    build:
+      commands:
+        - cd project-bolt-sb1-5x8hcjvw/project && npm run build
+  artifacts:
+    baseDirectory: project-bolt-sb1-5x8hcjvw/project/dist
+    files:
+      - '**/*'
+  cache:
+    paths:
+      - project-bolt-sb1-5x8hcjvw/project/node_modules/**/*

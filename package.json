@@ -1,0 +1,14 @@
+{
+  "name": "bot-preflight-test",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": [
+    "project-bolt-sb1-5x8hcjvw/project"
+  ],
+  "scripts": {
+    "dev": "npm --workspace=project-bolt-sb1-5x8hcjvw/project run dev",
+    "build": "npm --workspace=project-bolt-sb1-5x8hcjvw/project run build",
+    "lint": "npm --workspace=project-bolt-sb1-5x8hcjvw/project run lint",
+    "typecheck": "npm --workspace=project-bolt-sb1-5x8hcjvw/project run typecheck"
+  }
+}
