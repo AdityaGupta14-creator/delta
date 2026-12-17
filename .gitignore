@@ -25,5 +25,9 @@ futures-trades-monthly-BTCUSD-2026-12.csv/
 # Editor and OS files
 .vscode/
 .idea/
+.vercel/
 .DS_Store
 Thumbs.db
+
+.vercel
+.env*
