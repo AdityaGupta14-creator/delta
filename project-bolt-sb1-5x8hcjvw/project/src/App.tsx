@@ -5,6 +5,7 @@ import { ArrowLeft, Play, RefreshCw, RotateCcw } from 'lucide-react';
 import {
   analyzeBot,
   approveFixApi,
+  deleteUploadedBotApi,
   fetchBotDetails,
   fetchConfig,
   fetchPrice,
@@ -87,10 +88,10 @@ export function App() {
   const [livePrice, setLivePrice] = useState<number | null>(null);
   const [priceError, setPriceError] = useState<string | null>(null);
 
-  // Page 1 state
+  // Page 1 state (starts unselected until user pastes/uploads code on Page 1, or defaults when entering Page 2)
   const [uploadedBots, setUploadedBots] = useState<UploadedBotRecord[]>([]);
   const [uploadedCache, setUploadedCache] = useState<Record<string, BotDetailsResponse>>({});
-  const [selectedBotId, setSelectedBotId] = useState<string>('blind_retry');
+  const [selectedBotId, setSelectedBotId] = useState<string>('');
   const [botDetails, setBotDetails] = useState<BotDetailsResponse | null>(null);
   const [loadingBot, setLoadingBot] = useState(false);
   const [findings, setFindings] = useState<AstFinding[]>([]);
@@ -134,10 +135,13 @@ export function App() {
 
   const navigateTo = useCallback(
     (nextPage: WizardPage) => {
+      if (nextPage === 2 && !selectedBotId) {
+        setSelectedBotId(uploadedBots[0]?.id ?? 'blind_retry');
+      }
       setDirection(nextPage >= currentPage ? 1 : -1);
       setCurrentPage(nextPage);
     },
-    [currentPage],
+    [currentPage, selectedBotId, uploadedBots],
   );
 
   // Fetch initial config
@@ -150,10 +154,12 @@ export function App() {
       if (cfg.contracts.length > 0 && !cfg.contracts.some((c) => c.symbol === selectedSymbol)) {
         setSelectedSymbol(cfg.contracts[0].symbol);
       }
-      const allowed = new Set<string>(BUILTIN_BOT_IDS);
-      if (!allowed.has(selectedBotId)) {
-        const first = cfg.bots.find((b) => allowed.has(b.id));
-        if (first) setSelectedBotId(first.id);
+      if (selectedBotId && !selectedBotId.startsWith('upload')) {
+        const allowed = new Set<string>(BUILTIN_BOT_IDS);
+        if (!allowed.has(selectedBotId)) {
+          const first = cfg.bots.find((b) => allowed.has(b.id));
+          if (first) setSelectedBotId(first.id);
+        }
       }
     } catch (err) {
       setConfigError(
@@ -199,6 +205,14 @@ export function App() {
   // Fetch selected bot source + code scan findings
   useEffect(() => {
     let cancelled = false;
+    if (!selectedBotId) {
+      setBotDetails(null);
+      setFindings([]);
+      setRecommendedTests(['reply_lost']);
+      setScanLimits(null);
+      setLoadingBot(false);
+      return;
+    }
     if (uploadedCache[selectedBotId]) {
       const cached = uploadedCache[selectedBotId];
       setBotDetails(cached);
@@ -251,6 +265,9 @@ export function App() {
     if (isFrontendMockMode()) return 'sample';
     if (configLoading && !config) return 'connecting';
     if (configError && !config) return 'error';
+    if (config?.data_source === 'csv') return 'csv';
+    if (config?.data_source === 'mock') return 'sample';
+    if (config?.data_source === 'demo') return 'demo';
     if (config?.environment?.toLowerCase().includes('csv')) return 'csv';
     if (config?.mode === 'demo') return 'demo';
     return 'sample';
@@ -278,6 +295,8 @@ export function App() {
 
   const executeRun = useCallback(async () => {
     if (validSize === null) return;
+    const activeBotId = selectedBotId || uploadedBots[0]?.id || 'blind_retry';
+    if (!selectedBotId) setSelectedBotId(activeBotId);
     setRunning(true);
     setRunError(null);
     setBlockReason(null);
@@ -288,7 +307,7 @@ export function App() {
 
     try {
       const res = await runTestApi({
-        bot_id: selectedBotId,
+        bot_id: activeBotId,
         symbol: selectedSymbol,
         size: validSize,
         fault: selectedFault,
@@ -318,7 +337,7 @@ export function App() {
     } finally {
       setRunning(false);
     }
-  }, [navigateTo, recordRecentRun, selectedBotId, selectedFault, selectedSide, selectedSymbol, validSize]);
+  }, [navigateTo, recordRecentRun, selectedBotId, selectedFault, selectedSide, selectedSymbol, uploadedBots, validSize]);
 
   const handleApproveFix = async (runId: string, policy: string) => {
     if (!currentResult) return;
@@ -360,14 +379,16 @@ export function App() {
   };
 
   const handleDeleteUploaded = (id: string) => {
-    setUploadedBots((prev) => prev.filter((b) => b.id !== id));
+    void deleteUploadedBotApi(id).catch(() => undefined);
+    const remaining = uploadedBots.filter((b) => b.id !== id);
+    setUploadedBots(remaining);
     setUploadedCache((prev) => {
       const copy = { ...prev };
       delete copy[id];
       return copy;
     });
     if (selectedBotId === id) {
-      setSelectedBotId('blind_retry');
+      setSelectedBotId(currentPage === 1 ? (remaining[0]?.id ?? '') : (remaining[0]?.id ?? 'blind_retry'));
     }
   };
 
@@ -465,6 +486,7 @@ export function App() {
                   }}
                   onBotUploaded={handleBotUploaded}
                   onDeleteUploadedBot={handleDeleteUploaded}
+                  onProceedToScenario={() => navigateTo(2)}
                   botDetails={botDetails}
                   loadingBot={loadingBot}
                   findings={findings}
@@ -477,6 +499,15 @@ export function App() {
               {currentPage === 2 && (
                 <PageScenario
                   isNarrow={isNarrow}
+                  bots={config?.bots ?? []}
+                  uploadedBots={uploadedBots}
+                  selectedBotId={selectedBotId}
+                  onSelectBot={(id) => {
+                    setSelectedBotId(id);
+                    setBackendChecks(null);
+                    setBlockReason(null);
+                    setRunError(null);
+                  }}
                   selectedFault={selectedFault}
                   onSelectFault={(f) => {
                     setSelectedFault(f);
@@ -547,6 +578,13 @@ export function App() {
                   beforeRun={beforeRun}
                   contract={selectedContract}
                   livePrice={livePrice}
+                  dataSource={
+                    connectionMode === 'csv'
+                      ? 'csv'
+                      : connectionMode === 'demo'
+                        ? 'demo'
+                        : 'mock'
+                  }
                   activeRightTab={resultTab}
                   onChangeRightTab={setResultTab}
                   retesting={retesting}

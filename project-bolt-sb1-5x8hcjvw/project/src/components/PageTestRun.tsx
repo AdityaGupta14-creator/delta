@@ -163,6 +163,8 @@ export const PageTestRun: React.FC<PageTestRunProps> = ({
       return {
         before: { orders_on_exchange: 0, bot_status: 'Idle' },
         after: { orders_on_exchange: 0, bot_status: 'Idle' },
+        beforeDerived: true,
+        afterDerived: true,
       };
     }
     return computeEventStates(run, safeIndex);
@@ -357,10 +359,26 @@ export const PageTestRun: React.FC<PageTestRunProps> = ({
   const renderExchangeStateCard = (
     title: string,
     state: { orders_on_exchange: number; bot_status: string },
+    derived: boolean,
   ) => (
     <div className="space-y-3 p-4">
-      <div className="text-[14px] font-semibold" style={{ color: 'var(--text)' }}>
-        {title}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-[14px] font-semibold" style={{ color: 'var(--text)' }}>
+          {title}
+        </div>
+        {derived && (
+          <span
+            title="derived from events"
+            className="rounded-full border px-2 py-0.5 text-[12px]"
+            style={{
+              backgroundColor: 'var(--surface-elevated)',
+              borderColor: 'var(--border)',
+              color: 'var(--text-muted)',
+            }}
+          >
+            derived from events
+          </span>
+        )}
       </div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div
@@ -575,9 +593,9 @@ export const PageTestRun: React.FC<PageTestRunProps> = ({
             </div>
           </div>
         ) : rightTab === 'before' ? (
-          renderExchangeStateCard('Exchange state right before this step', states.before)
+          renderExchangeStateCard('Exchange state right before this step', states.before, states.beforeDerived)
         ) : (
-          renderExchangeStateCard('Exchange state right after this step', states.after)
+          renderExchangeStateCard('Exchange state right after this step', states.after, states.afterDerived)
         )}
       </div>
     </div>
@@ -724,7 +742,12 @@ export const PageTestRun: React.FC<PageTestRunProps> = ({
               </thead>
               <tbody>
                 {networkRows.map((row) => (
-                  <tr key={row.id} className="border-t" style={{ borderColor: 'var(--border)' }}>
+                  <tr
+                    key={row.id}
+                    className="border-t"
+                    style={{ borderColor: 'var(--border)' }}
+                    title={row.derived ? 'derived from events' : undefined}
+                  >
                     <td className="font-code px-3 py-2 font-medium" style={{ color: 'var(--text)' }}>
                       {row.name}
                     </td>

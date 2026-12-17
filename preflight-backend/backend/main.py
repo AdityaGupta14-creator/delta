@@ -1,11 +1,16 @@
+from collections import OrderedDict
+import logging
 import os
 import threading
 import time
+from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 load_dotenv()
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import ai
@@ -13,6 +18,7 @@ import analysis
 import bots
 import delta
 import engine
+import fixer
 import precheck
 
 MAX_SIZE = int(os.getenv("MAX_SIZE", "10"))
@@ -23,14 +29,92 @@ def _min_gap() -> float:
     return max(0.0, float(os.getenv("MIN_GAP", "3.0")))
 
 
-app = FastAPI(title="Bot Pre-Flight Test")
+logger = logging.getLogger("preflight")
+
+
+def data_source_mode() -> str:
+    if delta.is_mock():
+        return "mock"
+    if delta.is_csv_mode():
+        return "csv"
+    return "demo"
+
+
+def is_judging_mode() -> bool:
+    return os.getenv("JUDGING", "").strip() == "1"
+
+
+def _max_upload_bytes() -> int:
+    return max(64, int(os.getenv("MAX_UPLOAD_BYTES", str(20 * 1024))))
+
+
+def _max_uploads_per_ip() -> int:
+    return max(1, int(os.getenv("MAX_UPLOADS_PER_IP", "10")))
+
+
+def _max_stored_runs() -> int:
+    return max(10, int(os.getenv("MAX_STORED_RUNS", "200")))
+
+
+def _cors_origins() -> list[str]:
+    return [o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()]
+
+
+def validate_startup_configuration() -> None:
+    ds = data_source_mode()
+    if ds == "mock":
+        logger.warning("Running in MOCK mode (DELTA_MOCK=1): exchange orders and prices are simulated in memory.")
+    elif ds == "csv":
+        logger.warning("Running in CSV REPLAY mode (DELTA_CSV_DIR): market prices come from CSV files and orders are simulated locally.")
+    if is_judging_mode():
+        if ds in ("mock", "csv"):
+            raise RuntimeError(
+                f"JUDGING=1 forbids starting in '{ds}' mode. Set DELTA_MOCK=0, clear DELTA_CSV_DIR, and configure real Delta Demo keys."
+            )
+        if "*" in _cors_origins():
+            raise RuntimeError(
+                "JUDGING=1 forbids wildcard CORS_ORIGINS='*'. Set CORS_ORIGINS to the exact deployed frontend URL."
+            )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    validate_startup_configuration()
+    yield
+
+
+app = FastAPI(title="Bot Pre-Flight Test", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.getenv("CORS_ORIGINS", "*").split(","),
+    allow_origins=_cors_origins(),
     allow_methods=["*"],
     allow_headers=["*"],
 )
-run_lock, last_call, RUNS = threading.Lock(), {}, {}
+run_lock = threading.Lock()
+last_call: dict[str, float] = {}
+RUNS: OrderedDict[str, dict] = OrderedDict()
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "x"
+
+
+def _enforce_rate_limit(request: Request) -> None:
+    ip = _client_ip(request)
+    gap = _min_gap()
+    now = time.time()
+    if gap > 0 and (now - last_call.get(ip, 0.0) < gap):
+        raise HTTPException(429, "Wait a few seconds between requests.")
+    last_call[ip] = now
+
+
+def _store_run(run_id: str, meta: dict) -> None:
+    if run_id in RUNS:
+        RUNS.move_to_end(run_id)
+    RUNS[run_id] = meta
+    cap = _max_stored_runs()
+    while len(RUNS) > cap:
+        RUNS.popitem(last=False)
 
 
 class RunReq(BaseModel):
@@ -100,9 +184,11 @@ def config():
         ]
     except delta.DeltaError as e:
         raise HTTPException(502, str(e))
+    ds = data_source_mode()
     return {
         "mode": "mock" if delta.is_mock() else "demo",
-        "environment": "Delta Trade CSV Replay" if delta.is_csv_mode() else ("Simulated Exchange" if delta.is_mock() else "Delta Demo"),
+        "data_source": ds,
+        "environment": "Delta Trade CSV Replay" if ds == "csv" else ("Simulated Exchange" if ds == "mock" else "Delta Demo"),
         "ai_configured": ai.configured(),
         "max_size": MAX_SIZE,
         "bots": bots.list_selectable_bots(),
@@ -145,11 +231,28 @@ def analyze_bot(req: AnalyzeReq):
 
 
 @app.post("/api/bots/upload")
-def upload_bot(req: UploadBotReq):
+def upload_bot(req: UploadBotReq, request: Request):
+    _enforce_rate_limit(request)
+    code_bytes = len(req.code.encode("utf-8", errors="replace"))
+    max_bytes = _max_upload_bytes()
+    if code_bytes > max_bytes:
+        raise HTTPException(400, f"Bot code is too large ({code_bytes} bytes). Maximum allowed is {max_bytes} bytes.")
+    ip = _client_ip(request)
+    if bots.count_uploads_for_owner(ip) >= _max_uploads_per_ip():
+        raise HTTPException(429, "Too many uploaded bots for this session. Delete an uploaded bot first.")
     try:
-        return bots.register_uploaded_bot(req.name, req.code)
+        return bots.register_uploaded_bot(req.name, req.code, owner_ip=ip)
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+@app.delete("/api/bots/{bot_id}")
+def delete_bot(bot_id: str):
+    if bot_id in bots.BOTS:
+        raise HTTPException(400, "Built-in sample bots cannot be deleted.")
+    if not bots.delete_uploaded_bot(bot_id):
+        raise HTTPException(404, "Uploaded bot not found.")
+    return {"ok": True, "deleted_id": bot_id}
 
 
 def _execute_single(
@@ -173,19 +276,16 @@ def _execute_single(
     result = engine.run_test(bot_id, symbol, size, fault, side=side)
     ai_res = ai.analyze(code, bot_meta["findings"], result, fault, bot_id)
 
-    fix = None
-    if result["verdict"] == "FAIL" or bot_meta["findings"]:
-        policy = (ai_res or {}).get("suggested_policy") or ai.default_policy_for(fault, bot_id)
-        if not bots.bot_exists(policy) or policy == bot_id:
-            policy = ai.default_policy_for(fault, bot_id)
-        fix = {
-            "policy": policy,
-            "diff": bots.diff(bot_id, policy),
-            "suggested_code": bots._source(policy),
-            "changes": bots.build_change_explanations(bot_id, policy),
-            "explanation": (ai_res or {}).get("fix_explanation")
-            or f"Switch to '{bots.get_bot(policy)['name']}' pattern to handle '{fault}' safely.",
-        }
+    fix = fixer.generate_and_validate_fix(
+        bot_id=bot_id,
+        bot_meta=bot_meta,
+        result=result,
+        fault=fault,
+        symbol=symbol,
+        size=size,
+        side=side,
+        ai_res=ai_res,
+    )
 
     a = ai_res or {}
     result.update(
@@ -208,7 +308,18 @@ def _execute_single(
             "suggested_fix": fix,
         },
     )
-    RUNS[result["run_id"]] = {"bot_id": bot_id, "symbol": symbol, "size": size, "fault": fault, "side": side}
+    _store_run(
+        result["run_id"],
+        {
+            "bot_id": bot_id,
+            "symbol": symbol,
+            "size": size,
+            "fault": fault,
+            "side": side,
+            "fix_policy": (fix or {}).get("policy"),
+            "fix_code": (fix or {}).get("suggested_code") if fix and not fix.get("no_safe_fix") else None,
+        },
+    )
     return result
 
 
@@ -225,11 +336,7 @@ def run(req: RunReq, request: Request):
     size = int(req.size)
     side = req.side.strip().lower()
 
-    ip = request.client.host if request.client else "x"
-    gap = _min_gap()
-    if gap > 0 and (time.time() - last_call.get(ip, 0) < gap):
-        raise HTTPException(429, "Wait a few seconds between runs.")
-    last_call[ip] = time.time()
+    _enforce_rate_limit(request)
 
     if not run_lock.acquire(timeout=60):
         raise HTTPException(429, "Another test is running. Try again in a moment.")
@@ -241,12 +348,24 @@ def run(req: RunReq, request: Request):
 
 @app.post("/api/approve-fix")
 def approve(req: FixReq, request: Request):
+    _enforce_rate_limit(request)
     p = RUNS.get(req.run_id)
     if not p:
         return blocked("That run was not found. Run the test again first.")
-    target_policy = req.policy or ai.default_policy_for(p["fault"], p["bot_id"])
-    if not bots.bot_exists(target_policy) or target_policy == p["bot_id"]:
-        return blocked("Unknown or invalid fix policy.")
+    requested_policy = (req.policy or p.get("fix_policy") or ai.default_policy_for(p["fault"], p["bot_id"])).strip()
+    if requested_policy == "manual":
+        return blocked("No safe automatic fix was available for this run.")
+
+    custom_code = None
+    if requested_policy == "custom_patch":
+        custom_code = p.get("fix_code")
+        if not custom_code:
+            return blocked("No validated custom patch is attached to this run.")
+        target_policy = "custom_patch"
+    else:
+        target_policy = requested_policy
+        if not bots.bot_exists(target_policy) or target_policy == p["bot_id"]:
+            return blocked("Unknown or invalid fix policy.")
 
     checks, block_msg = precheck.run_prechecks(p["symbol"], p["size"], p.get("side", "buy"), CONTRACTS, MAX_SIZE)
     if block_msg:
@@ -255,7 +374,7 @@ def approve(req: FixReq, request: Request):
     if not run_lock.acquire(timeout=60):
         raise HTTPException(429, "Another test is running. Try again in a moment.")
     try:
-        bot_b_id = bots.create_bot_b_version(p["bot_id"], target_policy)
+        bot_b_id = bots.create_bot_b_version(p["bot_id"], target_policy, custom_code=custom_code)
         res = _execute_single(
             bot_b_id,
             p["symbol"],
@@ -274,7 +393,8 @@ def approve(req: FixReq, request: Request):
 
 
 @app.post("/api/compare")
-def compare(req: CompareReq):
+def compare(req: CompareReq, request: Request):
+    _enforce_rate_limit(request)
     if not bots.bot_exists(req.bot_a_id) or req.symbol not in CONTRACTS:
         raise HTTPException(400, "Unknown Bot A or contract.")
     if not float(req.size).is_integer() or not 1 <= req.size <= MAX_SIZE:
@@ -354,3 +474,44 @@ def compare(req: CompareReq):
         }
     finally:
         run_lock.release()
+
+
+def _resolve_frontend_dist() -> str | None:
+    candidates = [
+        os.getenv("FRONTEND_DIST", "").strip(),
+        os.path.normpath(
+            os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "..",
+                "..",
+                "project-bolt-sb1-5x8hcjvw",
+                "project",
+                "dist",
+            )
+        ),
+    ]
+    for c in candidates:
+        if c and os.path.isfile(os.path.join(c, "index.html")):
+            return os.path.abspath(c)
+    return None
+
+
+def _mount_frontend_spa() -> None:
+    dist_dir = _resolve_frontend_dist()
+    if not dist_dir:
+        return
+    assets_dir = os.path.join(dist_dir, "assets")
+    if os.path.isdir(assets_dir):
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="frontend-assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(404, "Not found")
+        target = os.path.abspath(os.path.join(dist_dir, full_path))
+        if target.startswith(dist_dir) and os.path.isfile(target):
+            return FileResponse(target)
+        return FileResponse(os.path.join(dist_dir, "index.html"))
+
+
+_mount_frontend_spa()

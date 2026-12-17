@@ -5,7 +5,12 @@ import {
   AlertTriangle,
   ArrowRight,
   Calculator,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Database,
   PanelLeftClose,
   PanelLeftOpen,
   Sparkles,
@@ -14,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { BackendRunResult, ContractConfig } from '../lib/types';
 import { getBotMeta, getScenarioTitle } from '../lib/botCatalog';
+import { CodeViewer } from './CodeViewer';
 import { MotionButton } from './MotionButton';
 import { ResizableHandle } from './ResizableHandle';
 
@@ -25,6 +31,7 @@ interface PageResultFixProps {
   beforeRun: BackendRunResult | null;
   contract: ContractConfig | null;
   livePrice: number | null;
+  dataSource: 'demo' | 'csv' | 'mock';
   activeRightTab: ResultRightTab;
   onChangeRightTab: (tab: ResultRightTab) => void;
   retesting: boolean;
@@ -68,6 +75,7 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
   beforeRun,
   contract,
   livePrice,
+  dataSource,
   activeRightTab,
   onChangeRightTab,
   retesting,
@@ -82,6 +90,15 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [mobileColumn, setMobileColumn] = useState<'verdict' | 'actions'>('verdict');
   const [incidentsPerMonth, setIncidentsPerMonth] = useState('4');
+  const [fixView, setFixView] = useState<'diff' | 'code'>('diff');
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
+
+  const handleCopyCode = (text: string) => {
+    void navigator.clipboard?.writeText(text);
+    setCopiedCode(true);
+    window.setTimeout(() => setCopiedCode(false), 1500);
+  };
 
   const isPass = result.verdict === 'PASS';
   const isFail = result.verdict === 'FAIL';
@@ -107,10 +124,22 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
 
   const contractValue = contract?.contract_value ?? 0.001;
   const orderPrice = Number(calcSourceRun.orders[0]?.price);
-  const calcPrice = livePrice ?? (Number.isFinite(orderPrice) && orderPrice > 0 ? orderPrice : 90000);
-  const perIncidentExposure = extraContracts * contractValue * calcPrice;
+  const calcPrice =
+    livePrice !== null && Number.isFinite(livePrice) && livePrice > 0
+      ? livePrice
+      : Number.isFinite(orderPrice) && orderPrice > 0
+        ? orderPrice
+        : null;
+  const perIncidentExposure = calcPrice !== null ? extraContracts * contractValue * calcPrice : null;
   const incidentsNum = Math.max(0, Number(incidentsPerMonth) || 0);
-  const monthlyExposure = perIncidentExposure * incidentsNum;
+  const monthlyExposure = perIncidentExposure !== null ? perIncidentExposure * incidentsNum : null;
+
+  const verifiedLabel =
+    dataSource === 'demo'
+      ? 'Verified on: Delta demo exchange'
+      : dataSource === 'csv'
+        ? 'Verified on: CSV replay (not live)'
+        : 'Verified on: Sample data';
 
   const diffLines = result.ai?.suggested_fix?.diff
     ? result.ai.suggested_fix.diff.split(/\r?\n/)
@@ -184,6 +213,28 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
               </>
             )}
           </div>
+          <div className="mt-1.5 text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+            {verifiedLabel}
+          </div>
+
+          {result.warnings && result.warnings.length > 0 && (
+            <div
+              role="note"
+              className="mt-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-[13.5px]"
+              style={{
+                backgroundColor: 'var(--warn-soft)',
+                borderColor: 'var(--warn-border)',
+                color: 'var(--warn-text)',
+              }}
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <div className="space-y-0.5" style={{ color: 'var(--text)' }}>
+                {result.warnings.map((w, i) => (
+                  <div key={i}>{w}</div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* AI Explanation Card */}
@@ -242,6 +293,148 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
               </p>
             </div>
           </div>
+        </div>
+
+        {/* Collapsible Raw Exchange Evidence */}
+        <div
+          className="rounded-xl border"
+          style={{ backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border)' }}
+        >
+          <button
+            type="button"
+            onClick={() => setEvidenceOpen((v) => !v)}
+            aria-expanded={evidenceOpen}
+            className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left"
+          >
+            <div className="flex items-center gap-2">
+              <Database className="h-4 w-4" style={{ color: 'var(--accent)' }} aria-hidden="true" />
+              <span className="text-[14.5px] font-semibold" style={{ color: 'var(--text)' }}>
+                Evidence
+              </span>
+              <span className="font-mono-num text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                ({result.raw_evidence?.counted_orders?.length ?? result.orders.length} counted
+                {result.raw_evidence?.raw_orders
+                  ? ` / ${result.raw_evidence.raw_orders.length} read from ${result.raw_evidence.data_source}`
+                  : ''})
+              </span>
+            </div>
+            {evidenceOpen ? (
+              <ChevronDown className="h-4 w-4" style={{ color: 'var(--text-muted)' }} aria-hidden="true" />
+            ) : (
+              <ChevronRight className="h-4 w-4" style={{ color: 'var(--text-muted)' }} aria-hidden="true" />
+            )}
+          </button>
+
+          {evidenceOpen && (
+            <div className="space-y-3 border-t px-4 py-3 text-[12.5px]" style={{ borderColor: 'var(--border)' }}>
+              {result.raw_evidence ? (
+                <>
+                  <div className="flex flex-wrap gap-3" style={{ color: 'var(--text-secondary)' }}>
+                    <span>
+                      Data source:{' '}
+                      <strong className="font-code" style={{ color: 'var(--text)' }}>
+                        {result.raw_evidence.data_source}
+                      </strong>
+                    </span>
+                    <span>
+                      Run ID:{' '}
+                      <strong className="font-code" style={{ color: 'var(--text)' }}>
+                        {result.raw_evidence.run_id}
+                      </strong>
+                    </span>
+                    <span>
+                      Counted:{' '}
+                      <strong className="font-mono-num" style={{ color: 'var(--text)' }}>
+                        {result.raw_evidence.counted_orders.length}
+                      </strong>
+                    </span>
+                    <span>
+                      Excluded:{' '}
+                      <strong className="font-mono-num" style={{ color: 'var(--text)' }}>
+                        {result.raw_evidence.excluded_orders.length}
+                      </strong>
+                    </span>
+                  </div>
+
+                  {result.raw_evidence.error && (
+                    <p style={{ color: 'var(--fail-text)' }}>{result.raw_evidence.error}</p>
+                  )}
+
+                  <div>
+                    <div className="mb-1 font-semibold" style={{ color: 'var(--text)' }}>
+                      Orders counted for this run ({result.raw_evidence.counted_orders.length})
+                    </div>
+                    {result.raw_evidence.counted_orders.length === 0 ? (
+                      <p style={{ color: 'var(--text-muted)' }}>No orders matched this run ID.</p>
+                    ) : (
+                      <div className="overflow-x-auto rounded-lg border" style={{ borderColor: 'var(--border)' }}>
+                        <table className="font-code w-full border-collapse text-left text-[11.5px]">
+                          <thead>
+                            <tr style={{ backgroundColor: 'var(--surface)', color: 'var(--text-muted)' }}>
+                              <th className="px-2 py-1.5">ID</th>
+                              <th className="px-2 py-1.5">Client ID</th>
+                              <th className="px-2 py-1.5">Side</th>
+                              <th className="px-2 py-1.5">Size</th>
+                              <th className="px-2 py-1.5">State</th>
+                              <th className="px-2 py-1.5">Source</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {result.raw_evidence.counted_orders.map((o) => (
+                              <tr key={`${o.id}-${o.client_order_id}`} className="border-t" style={{ borderColor: 'var(--border)' }}>
+                                <td className="px-2 py-1">{o.id}</td>
+                                <td className="px-2 py-1">{o.client_order_id ?? '—'}</td>
+                                <td className="px-2 py-1">{o.side}</td>
+                                <td className="px-2 py-1">{o.size}</td>
+                                <td className="px-2 py-1">{o.state}</td>
+                                <td className="px-2 py-1">{o.source ?? result.raw_evidence?.data_source}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+
+                  {result.raw_evidence.excluded_orders.length > 0 && (
+                    <div>
+                      <div className="mb-1 font-semibold" style={{ color: 'var(--text)' }}>
+                        Orders returned by exchange &amp; excluded ({result.raw_evidence.excluded_orders.length})
+                      </div>
+                      <div className="overflow-x-auto rounded-lg border" style={{ borderColor: 'var(--border)' }}>
+                        <table className="font-code w-full border-collapse text-left text-[11.5px]">
+                          <thead>
+                            <tr style={{ backgroundColor: 'var(--surface)', color: 'var(--text-muted)' }}>
+                              <th className="px-2 py-1.5">ID</th>
+                              <th className="px-2 py-1.5">Client ID</th>
+                              <th className="px-2 py-1.5">Side</th>
+                              <th className="px-2 py-1.5">Source</th>
+                              <th className="px-2 py-1.5">Why excluded</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {result.raw_evidence.excluded_orders.slice(0, 15).map((o, idx) => (
+                              <tr key={`ex-${o.id}-${idx}`} className="border-t" style={{ borderColor: 'var(--border)' }}>
+                                <td className="px-2 py-1">{o.id}</td>
+                                <td className="px-2 py-1">{o.client_order_id ?? '—'}</td>
+                                <td className="px-2 py-1">{o.side}</td>
+                                <td className="px-2 py-1">{o.source ?? result.raw_evidence?.data_source}</td>
+                                <td className="px-2 py-1">{o.reason ?? 'filtered'}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <p style={{ color: 'var(--text-muted)' }}>
+                  No raw ledger breakdown was returned for this run.
+                </p>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>
@@ -317,9 +510,68 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
                   </span>
                 </div>
                 {beforeRun && isPass && (
-                  <p className="mt-2 text-[14px]" style={{ color: 'var(--text-secondary)' }}>
-                    Check the &ldquo;Before and after&rdquo; tab to compare the original failing run against this verified retest.
-                  </p>
+                  <div className="mt-3 space-y-3">
+                    <p className="text-[14px]" style={{ color: 'var(--text-secondary)' }}>
+                      Check &ldquo;Before and after&rdquo; to compare runs, or copy the verified corrected bot code below.
+                    </p>
+                    {result.source?.code && (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[13.5px] font-semibold" style={{ color: 'var(--text)' }}>
+                            Verified corrected Python code
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyCode(result.source?.code ?? '')}
+                            className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12.5px] font-medium"
+                            style={{
+                              backgroundColor: 'var(--surface)',
+                              borderColor: 'var(--border-strong)',
+                              color: 'var(--text)',
+                            }}
+                          >
+                            {copiedCode ? (
+                              <>
+                                <Check className="h-3.5 w-3.5" style={{ color: 'var(--pass)' }} aria-hidden="true" />
+                                <span>Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Copy code</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <div className="max-h-72 overflow-hidden rounded-xl border" style={{ borderColor: 'var(--border)' }}>
+                          <CodeViewer code={result.source.code} />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : result.ai.suggested_fix.no_safe_fix ? (
+              <div
+                className="space-y-3 rounded-xl border p-5"
+                style={{
+                  backgroundColor: 'var(--warn-soft)',
+                  borderColor: 'var(--warn-border)',
+                }}
+              >
+                <div className="flex items-center gap-2 text-[15.5px] font-semibold" style={{ color: 'var(--warn-text)' }}>
+                  <AlertTriangle className="h-5 w-5 shrink-0" aria-hidden="true" />
+                  <span>No safe automatic fix; here is manual guidance</span>
+                </div>
+                <p className="text-[14px]" style={{ color: 'var(--text)' }}>
+                  An automatic patch could not be verified to pass the isolated sandbox run cleanly. Review the issues below and apply the change manually:
+                </p>
+                {result.ai.suggested_fix.manual_guidance && result.ai.suggested_fix.manual_guidance.length > 0 && (
+                  <ul className="list-disc space-y-1.5 pl-5 text-[13.5px]" style={{ color: 'var(--text)' }}>
+                    {result.ai.suggested_fix.manual_guidance.map((tip, i) => (
+                      <li key={i}>{tip}</li>
+                    ))}
+                  </ul>
                 )}
               </div>
             ) : fixRejected ? (
@@ -339,7 +591,9 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
                   <div className="flex items-center gap-2">
                     <Wrench className="h-4 w-4" style={{ color: 'var(--accent)' }} aria-hidden="true" />
                     <h3 className="text-[15.5px] font-semibold" style={{ color: 'var(--text)' }}>
-                      Recommended safety change ({getBotMeta(result.ai.suggested_fix.policy).name})
+                      {result.ai.suggested_fix.is_replacement
+                        ? `Replace with the safer bot: ${result.ai.suggested_fix.replacement_name ?? getBotMeta(result.ai.suggested_fix.policy).name}`
+                        : 'Suggested patch for your bot'}
                     </h3>
                   </div>
                 </div>
@@ -348,45 +602,113 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
                   {result.ai.suggested_fix.explanation}
                 </p>
 
-                {diffLines.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div
-                    className="max-h-72 overflow-auto rounded-xl border py-2"
+                    className="inline-flex rounded-lg border p-0.5 text-[12.5px]"
                     style={{
-                      backgroundColor: 'var(--surface-code)',
+                      backgroundColor: 'var(--surface-elevated)',
                       borderColor: 'var(--border)',
                     }}
+                    role="tablist"
+                    aria-label="Fix display mode"
                   >
-                    <pre className="font-code m-0 min-w-max text-[13px] leading-6">
-                      {diffLines.map((line, i) => {
-                        const isAdd = line.startsWith('+') && !line.startsWith('+++');
-                        const isDel = line.startsWith('-') && !line.startsWith('---');
-                        const isHead =
-                          line.startsWith('@@') || line.startsWith('---') || line.startsWith('+++');
-                        return (
-                          <div
-                            key={i}
-                            className="whitespace-pre px-3.5"
-                            style={{
-                              backgroundColor: isAdd
-                                ? 'var(--pass-soft)'
-                                : isDel
-                                  ? 'var(--fail-soft)'
-                                  : 'transparent',
-                              color: isAdd
-                                ? 'var(--pass-text)'
-                                : isDel
-                                  ? 'var(--fail-text)'
-                                  : isHead
-                                    ? 'var(--text-muted)'
-                                    : 'var(--text)',
-                            }}
-                          >
-                            {line || ' '}
-                          </div>
-                        );
-                      })}
-                    </pre>
+                    {(
+                      [
+                        { id: 'diff', label: 'Changes diff' },
+                        { id: 'code', label: 'Full corrected code' },
+                      ] as const
+                    ).map((mode) => {
+                      const active = fixView === mode.id;
+                      return (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setFixView(mode.id)}
+                          className="rounded-md px-3 py-1 font-medium transition-colors"
+                          style={{
+                            backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
+                            color: active ? 'var(--text)' : 'var(--text-muted)',
+                          }}
+                        >
+                          {mode.label}
+                        </button>
+                      );
+                    })}
                   </div>
+
+                  {result.ai.suggested_fix.suggested_code && (
+                    <button
+                      type="button"
+                      onClick={() => handleCopyCode(result.ai?.suggested_fix?.suggested_code ?? '')}
+                      className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12.5px] font-medium"
+                      style={{
+                        backgroundColor: 'var(--surface-elevated)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text)',
+                      }}
+                    >
+                      {copiedCode ? (
+                        <>
+                          <Check className="h-3.5 w-3.5" style={{ color: 'var(--pass)' }} aria-hidden="true" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Copy corrected code</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+
+                {fixView === 'code' && result.ai.suggested_fix.suggested_code ? (
+                  <div className="max-h-72 overflow-hidden rounded-xl border" style={{ borderColor: 'var(--border)' }}>
+                    <CodeViewer code={result.ai.suggested_fix.suggested_code} />
+                  </div>
+                ) : (
+                  diffLines.length > 0 && (
+                    <div
+                      className="max-h-72 overflow-auto rounded-xl border py-2"
+                      style={{
+                        backgroundColor: 'var(--surface-code)',
+                        borderColor: 'var(--border)',
+                      }}
+                    >
+                      <pre className="font-code m-0 min-w-max text-[13px] leading-6">
+                        {diffLines.map((line, i) => {
+                          const isAdd = line.startsWith('+') && !line.startsWith('+++');
+                          const isDel = line.startsWith('-') && !line.startsWith('---');
+                          const isHead =
+                            line.startsWith('@@') || line.startsWith('---') || line.startsWith('+++');
+                          return (
+                            <div
+                              key={i}
+                              className="whitespace-pre px-3.5"
+                              style={{
+                                backgroundColor: isAdd
+                                  ? 'var(--pass-soft)'
+                                  : isDel
+                                    ? 'var(--fail-soft)'
+                                    : 'transparent',
+                                color: isAdd
+                                  ? 'var(--pass-text)'
+                                  : isDel
+                                    ? 'var(--fail-text)'
+                                    : isHead
+                                      ? 'var(--text-muted)'
+                                      : 'var(--text)',
+                              }}
+                            >
+                              {line || ' '}
+                            </div>
+                          );
+                        })}
+                      </pre>
+                    </div>
+                  )
                 )}
 
                 <div className="flex flex-wrap items-center gap-3">
@@ -442,7 +764,7 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
                 <h3 className="text-[16px] font-semibold" style={{ color: 'var(--text)' }}>
                   Before and after retest
                 </h3>
-                {isPass && (
+                {isPass ? (
                   <span
                     className="inline-flex items-center gap-1.5 rounded-full border px-3 py-0.5 text-[13px] font-semibold"
                     style={{
@@ -453,6 +775,18 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
                   >
                     <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                     <span>Duplicate avoided under the same failure</span>
+                  </span>
+                ) : (
+                  <span
+                    className="inline-flex items-center gap-1.5 rounded-full border px-3 py-0.5 text-[13px] font-semibold"
+                    style={{
+                      backgroundColor: 'var(--fail-soft)',
+                      borderColor: 'var(--fail-border)',
+                      color: 'var(--fail-text)',
+                    }}
+                  >
+                    <XCircle className="h-4 w-4" aria-hidden="true" />
+                    <span>Retest still did not pass — fix failed</span>
                   </span>
                 )}
               </div>
@@ -486,7 +820,7 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
                   className="rounded-xl border p-4"
                   style={{
                     backgroundColor: 'var(--surface)',
-                    borderColor: isPass ? 'var(--pass-border)' : 'var(--border)',
+                    borderColor: isPass ? 'var(--pass-border)' : isFail ? 'var(--fail-border)' : 'var(--border)',
                   }}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -495,7 +829,7 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
                     </span>
                     <span
                       className="font-mono-num text-[14.5px] font-bold"
-                      style={{ color: isPass ? 'var(--pass-text)' : 'var(--warn-text)' }}
+                      style={{ color: isPass ? 'var(--pass-text)' : isFail ? 'var(--fail-text)' : 'var(--warn-text)' }}
                     >
                       {verdictHeading(result.verdict)}
                     </span>
@@ -533,10 +867,14 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
                   Unintended exposure avoided per incident
                 </div>
                 <div className="font-mono-num mt-1 text-[22px] font-bold" style={{ color: 'var(--text)' }}>
-                  ${perIncidentExposure.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {perIncidentExposure !== null
+                    ? `$${perIncidentExposure.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                    : 'Price unavailable'}
                 </div>
                 <div className="font-mono-num mt-1 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
-                  {extraContracts} extra contract{extraContracts === 1 ? '' : 's'} × {contractValue} × ${calcPrice.toLocaleString()}
+                  {calcPrice !== null
+                    ? `${extraContracts} extra contract${extraContracts === 1 ? '' : 's'} × ${contractValue} × $${calcPrice.toLocaleString()}`
+                    : 'Waiting for contract mark price'}
                 </div>
               </div>
 
@@ -547,11 +885,13 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
                 <div className="text-[13px]" style={{ color: 'var(--text-muted)' }}>
                   Estimated monthly exposure avoided
                 </div>
-                <div className="font-mono-num mt-1 text-[22px] font-bold" style={{ color: 'var(--pass-text)' }}>
-                  ${monthlyExposure.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                <div className="font-mono-num mt-1 text-[22px] font-bold" style={{ color: monthlyExposure !== null ? 'var(--pass-text)' : 'var(--text-muted)' }}>
+                  {monthlyExposure !== null
+                    ? `$${monthlyExposure.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                    : '—'}
                 </div>
                 <div className="mt-1 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
-                  Based on your monthly incident assumption below
+                  {monthlyExposure !== null ? 'Based on your monthly incident assumption below' : 'Requires live or fill price'}
                 </div>
               </div>
             </div>

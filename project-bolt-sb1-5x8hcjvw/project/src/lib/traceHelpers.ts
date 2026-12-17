@@ -69,17 +69,24 @@ function eventAddsOrder(ev: BackendEvent): number {
 export function computeEventStates(
   run: BackendRunResult,
   eventIndex: number,
-): { before: EventExchangeState; after: EventExchangeState } {
+): {
+  before: EventExchangeState;
+  after: EventExchangeState;
+  beforeDerived: boolean;
+  afterDerived: boolean;
+} {
   const ev = run.events[eventIndex];
   if (!ev) {
     return {
       before: { orders_on_exchange: 0, bot_status: 'Idle' },
       after: { orders_on_exchange: 0, bot_status: 'Idle' },
+      beforeDerived: true,
+      afterDerived: true,
     };
   }
 
   if (ev.state_before && ev.state_after) {
-    return { before: ev.state_before, after: ev.state_after };
+    return { before: ev.state_before, after: ev.state_after, beforeDerived: false, afterDerived: false };
   }
 
   let runningOrders = 0;
@@ -122,6 +129,8 @@ export function computeEventStates(
       orders_on_exchange: runningOrders,
       bot_status: afterStatus,
     },
+    beforeDerived: !ev.state_before,
+    afterDerived: !ev.state_after,
   };
 }
 
@@ -129,6 +138,7 @@ export interface NetworkRow extends BackendRequestRecord {
   id: string;
   dropped?: boolean;
   injected_fault?: string | null;
+  derived?: boolean;
 }
 
 export function buildNetworkRows(run: BackendRunResult): NetworkRow[] {
@@ -136,6 +146,7 @@ export function buildNetworkRows(run: BackendRunResult): NetworkRow[] {
     return run.requests.map((r, idx) => ({
       ...r,
       id: `req-${idx}`,
+      derived: false,
     }));
   }
 
@@ -149,6 +160,7 @@ export function buildNetworkRows(run: BackendRunResult): NetworkRow[] {
     start_ms: log.offset_ms,
     dropped: log.dropped,
     injected_fault: log.injected_fault,
+    derived: true,
     note: log.dropped
       ? 'Response dropped before reaching bot'
       : log.injected_fault

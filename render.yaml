@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: bot-preflight-test
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: DELTA_MOCK
+        value: "0"
+      - key: DELTA_CSV_DIR
+        value: ""
+      - key: JUDGING
+        value: "1"
+      - key: DELTA_BASE_URL
+        value: "https://cdn-ind.testnet.deltaex.org"
+      - key: DELTA_API_KEY
+        sync: false
+      - key: DELTA_API_SECRET
+        sync: false
+      - key: AI_PROVIDER
+        value: "gemini"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: AI_MODEL
+        value: "gemini-3.5-flash-lite"
+      - key: CORS_ORIGINS
+        sync: false
+      - key: CONTRACTS
+        value: "BTCUSD,ETHUSD"
+      - key: MAX_SIZE
+        value: "10"
+      - key: MIN_GAP
+        value: "3.0"
+      - key: SANDBOX_TIMEOUT
+        value: "20"

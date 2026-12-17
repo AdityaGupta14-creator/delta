@@ -86,12 +86,16 @@ export function analyzeBot(botId: string): Promise<AnalyzeResponse> {
 
 export function uploadBot(name: string, code: string): Promise<BotDetailsResponse> {
   if (isFrontendMockMode()) {
+    const lineCount = code ? code.split(/\r?\n/).length : 0;
     return Promise.resolve({
       id: `upload-${Date.now()}`,
       name,
       version: 'Uploaded',
       kind: 'uploaded',
       code,
+      entry_function: null,
+      adapter_mode: 'gateway',
+      line_count: lineCount,
       risky_lines: [],
       findings: [],
       recommended_tests: ['reply_lost'],
@@ -101,6 +105,15 @@ export function uploadBot(name: string, code: string): Promise<BotDetailsRespons
   return request<BotDetailsResponse>('/api/bots/upload', {
     method: 'POST',
     body: JSON.stringify({ name, code }),
+  });
+}
+
+export function deleteUploadedBotApi(botId: string): Promise<{ ok: boolean; deleted_id: string }> {
+  if (isFrontendMockMode()) {
+    return Promise.resolve({ ok: true, deleted_id: botId });
+  }
+  return request<{ ok: boolean; deleted_id: string }>(`/api/bots/${encodeURIComponent(botId)}`, {
+    method: 'DELETE',
   });
 }
 

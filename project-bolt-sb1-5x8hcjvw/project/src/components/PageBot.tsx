@@ -1,7 +1,8 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Group, Panel } from 'react-resizable-panels';
 import type { Layout, PanelImperativeHandle } from 'react-resizable-panels';
 import {
+  ArrowRight,
   CheckCircle2,
   Code2,
   FileCode,
@@ -19,7 +20,7 @@ import type {
   BotSummary,
   UploadedBotRecord,
 } from '../lib/types';
-import { BUILTIN_BOT_IDS, formatRuleFinding, getBotMeta } from '../lib/botCatalog';
+import { formatRuleFinding } from '../lib/botCatalog';
 import { uploadBot } from '../lib/api';
 import { CodeViewer } from './CodeViewer';
 import { MotionButton } from './MotionButton';
@@ -33,12 +34,24 @@ interface PageBotProps {
   onSelectBot: (id: string) => void;
   onBotUploaded: (bot: UploadedBotRecord, details: BotDetailsResponse) => void;
   onDeleteUploadedBot: (id: string) => void;
+  onProceedToScenario: () => void;
   botDetails: BotDetailsResponse | null;
   loadingBot: boolean;
   findings: AstFinding[];
   scanLimits: string | null;
   savedLayout: Layout | undefined;
   onLayoutChange: (layout: Layout) => void;
+}
+
+interface UploadConfirmation {
+  botId: string;
+  name: string;
+  sourceKind: 'file' | 'paste';
+  fileName?: string;
+  lineCount: number;
+  entryFunction: string | null;
+  adapterMode: 'gateway' | 'delta_rest';
+  findingsCount: number;
 }
 
 export const PageBot: React.FC<PageBotProps> = ({
@@ -49,6 +62,7 @@ export const PageBot: React.FC<PageBotProps> = ({
   onSelectBot,
   onBotUploaded,
   onDeleteUploadedBot,
+  onProceedToScenario,
   botDetails,
   loadingBot,
   findings,
@@ -64,29 +78,19 @@ export const PageBot: React.FC<PageBotProps> = ({
   const [rightCollapsed, setRightCollapsed] = useState(false);
   const [mobileTab, setMobileTab] = useState<'bots' | 'code'>('bots');
 
-  // Upload card state
-  const [uploadMode, setUploadMode] = useState<'file' | 'paste'>('file');
+  // Upload card state (paste first so user can paste -> Upload immediately)
+  const [uploadMode, setUploadMode] = useState<'file' | 'paste'>('paste');
   const [uploadName, setUploadName] = useState('');
   const [uploadCode, setUploadCode] = useState('');
+  const [attachedFileName, setAttachedFileName] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadFeedback, setUploadFeedback] = useState<'idle' | 'success' | 'error'>('idle');
+  const [confirmation, setConfirmation] = useState<UploadConfirmation | null>(null);
 
-  // Build clean 6 sample bots + user-uploaded bots only (no saved Bot B copies or duplicates)
-  const sampleBots = useMemo(() => {
-    const byId = new Map(bots.map((b) => [b.id, b]));
-    return BUILTIN_BOT_IDS.map((id) => {
-      const existing = byId.get(id);
-      const meta = getBotMeta(id, existing?.name);
-      return {
-        id,
-        name: meta.name,
-        description: meta.description,
-        safety: meta.safety,
-      };
-    });
-  }, [bots]);
+  // Keep bots prop referenced for backwards-compatible signature; Page 1 only lists user-uploaded code
+  void bots;
 
   const handleFileSelected = async (file: File) => {
     setUploadError(null);
@@ -96,6 +100,7 @@ export const PageBot: React.FC<PageBotProps> = ({
     }
     const text = await file.text();
     setUploadCode(text);
+    setAttachedFileName(file.name);
     if (!uploadName.trim()) {
       setUploadName(file.name.replace(/\.py$/i, ''));
     }
@@ -121,13 +126,45 @@ export const PageBot: React.FC<PageBotProps> = ({
       );
       return;
     }
+    const currentSourceKind: 'file' | 'paste' =
+      uploadMode === 'file' && attachedFileName ? 'file' : 'paste';
+    const currentFileName = attachedFileName ?? undefined;
     const finalName = (uploadName.trim() || 'Uploaded bot').slice(0, 48);
     setUploading(true);
     try {
       const details = await uploadBot(finalName, uploadCode);
-      onBotUploaded({ id: details.id, name: details.name || finalName, code: uploadCode }, details);
+      const lineCount = details.line_count ?? uploadCode.split(/\r?\n/).length;
+      const entryFn = details.entry_function ?? null;
+      const adapterMode = details.adapter_mode ?? 'gateway';
+      onBotUploaded(
+        {
+          id: details.id,
+          name: details.name || finalName,
+          code: uploadCode,
+          sourceKind: currentSourceKind,
+          fileName: currentFileName,
+          entry_function: entryFn,
+          adapter_mode: adapterMode,
+          line_count: lineCount,
+        },
+        details,
+      );
+      setConfirmation({
+        botId: details.id,
+        name: details.name || finalName,
+        sourceKind: currentSourceKind,
+        fileName: currentFileName,
+        lineCount,
+        entryFunction: entryFn,
+        adapterMode,
+        findingsCount: details.findings?.length ?? 0,
+      });
       setUploadName('');
       setUploadCode('');
+      setAttachedFileName(null);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
       setUploadFeedback('success');
       window.setTimeout(() => setUploadFeedback('idle'), 1400);
       if (isNarrow) setMobileTab('code');
@@ -166,10 +203,10 @@ export const PageBot: React.FC<PageBotProps> = ({
       >
         <div>
           <h2 className="text-[15px] font-semibold" style={{ color: 'var(--text)' }}>
-            Bot library
+            Add bot code
           </h2>
           <p className="text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
-            Choose a sample bot or upload your own
+            Paste code or choose a .py file, then click Upload to analyze it
           </p>
         </div>
         {!isNarrow && (
@@ -178,121 +215,16 @@ export const PageBot: React.FC<PageBotProps> = ({
             onClick={toggleLeftPanel}
             className="rounded-md p-1.5 hover:opacity-80"
             style={{ color: 'var(--text-muted)' }}
-            title="Collapse bot library"
-            aria-label="Collapse bot library"
+            title="Collapse code upload panel"
+            aria-label="Collapse code upload panel"
           >
             <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
           </button>
         )}
       </div>
 
-      <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5">
-        {/* 6 Sample Bots */}
-        <div className="space-y-2" role="radiogroup" aria-label="Sample bots">
-          {sampleBots.map((bot) => {
-            const selected = bot.id === selectedBotId;
-            const isRisky = bot.safety === 'Risky';
-            return (
-              <button
-                key={bot.id}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                onClick={() => {
-                  onSelectBot(bot.id);
-                  if (isNarrow) setMobileTab('code');
-                }}
-                className="w-full rounded-xl border p-3.5 text-left transition-colors"
-                style={{
-                  backgroundColor: selected ? 'var(--accent-soft)' : 'var(--surface-elevated)',
-                  borderColor: selected ? 'var(--accent)' : 'var(--border)',
-                }}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[14.5px] font-semibold" style={{ color: 'var(--text)' }}>
-                    {bot.name}
-                  </span>
-                  <span
-                    className="shrink-0 rounded-full border px-2.5 py-0.5 text-[12px] font-medium"
-                    style={{
-                      backgroundColor: isRisky ? 'var(--fail-soft)' : 'var(--pass-soft)',
-                      borderColor: isRisky ? 'var(--fail-border)' : 'var(--pass-border)',
-                      color: isRisky ? 'var(--fail-text)' : 'var(--pass-text)',
-                    }}
-                  >
-                    {bot.safety}
-                  </span>
-                </div>
-                <p className="mt-1 text-[13.5px] leading-snug" style={{ color: 'var(--text-secondary)' }}>
-                  {bot.description}
-                </p>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Uploaded Bots */}
-        {uploadedBots.length > 0 && (
-          <div className="space-y-2 pt-1">
-            {uploadedBots.map((bot) => {
-              const selected = bot.id === selectedBotId;
-              return (
-                <div
-                  key={bot.id}
-                  className="flex items-center justify-between gap-2 rounded-xl border p-3.5 transition-colors"
-                  style={{
-                    backgroundColor: selected ? 'var(--accent-soft)' : 'var(--surface-elevated)',
-                    borderColor: selected ? 'var(--accent)' : 'var(--border)',
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onSelectBot(bot.id);
-                      if (isNarrow) setMobileTab('code');
-                    }}
-                    className="min-w-0 flex-1 text-left"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="truncate text-[14.5px] font-semibold" style={{ color: 'var(--text)' }}>
-                        {bot.name}
-                      </span>
-                      <span
-                        className="shrink-0 rounded-full border px-2 py-0.5 text-[12px] font-medium"
-                        style={{
-                          backgroundColor: 'var(--accent-soft)',
-                          borderColor: 'var(--accent-border)',
-                          color: 'var(--accent)',
-                        }}
-                      >
-                        Uploaded
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-[13px]" style={{ color: 'var(--text-secondary)' }}>
-                      Custom Python bot loaded for testing
-                    </p>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onDeleteUploadedBot(bot.id)}
-                    className="shrink-0 rounded-lg border p-2 transition-colors hover:opacity-80"
-                    style={{
-                      backgroundColor: 'var(--surface)',
-                      borderColor: 'var(--border)',
-                      color: 'var(--fail-text)',
-                    }}
-                    aria-label={`Delete ${bot.name}`}
-                    title={`Delete ${bot.name}`}
-                  >
-                    <Trash2 className="h-4 w-4" aria-hidden="true" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Add .py file or paste Python code Card */}
+      <div className="flex-1 space-y-3 overflow-y-auto p-3.5">
+        {/* Paste code or upload .py file FIRST on top left */}
         <form
           onSubmit={handleUploadSubmit}
           className="rounded-xl border p-3.5"
@@ -305,7 +237,7 @@ export const PageBot: React.FC<PageBotProps> = ({
             <div className="flex items-center gap-2">
               <Upload className="h-4 w-4" style={{ color: 'var(--accent)' }} aria-hidden="true" />
               <h3 className="text-[14.5px] font-semibold" style={{ color: 'var(--text)' }}>
-                Add a Python bot
+                Your Python bot
               </h3>
             </div>
 
@@ -320,8 +252,8 @@ export const PageBot: React.FC<PageBotProps> = ({
             >
               {(
                 [
-                  { id: 'file', label: 'Upload .py file' },
                   { id: 'paste', label: 'Paste code' },
+                  { id: 'file', label: 'Upload .py file' },
                 ] as const
               ).map((tab) => {
                 const active = uploadMode === tab.id;
@@ -356,7 +288,7 @@ export const PageBot: React.FC<PageBotProps> = ({
               }}
               onDragLeave={() => setDragActive(false)}
               onDrop={handleDrop}
-              className="mt-2.5 rounded-lg border border-dashed p-3 text-center transition-colors"
+              className="mt-2.5 rounded-lg border border-dashed p-3.5 text-center transition-colors"
               style={{
                 backgroundColor: dragActive ? 'var(--accent-soft)' : 'var(--surface)',
                 borderColor: dragActive ? 'var(--accent)' : 'var(--border-strong)',
@@ -373,7 +305,17 @@ export const PageBot: React.FC<PageBotProps> = ({
                 }}
               />
               <p className="text-[13px]" style={{ color: 'var(--text-secondary)' }}>
-                {uploadCode ? 'Python file ready to add.' : 'Drop a .py file here or pick one from your computer.'}
+                {uploadCode ? (
+                  <>
+                    File attached:{' '}
+                    <span className="font-semibold" style={{ color: 'var(--text)' }}>
+                      {attachedFileName ?? 'script.py'}
+                    </span>{' '}
+                    ({uploadCode.split(/\r?\n/).length} lines) — click Upload to confirm
+                  </>
+                ) : (
+                  'Drop a .py file here or pick one from your computer.'
+                )}
               </p>
               <button
                 type="button"
@@ -392,7 +334,9 @@ export const PageBot: React.FC<PageBotProps> = ({
             <div className="mt-2.5 space-y-1.5">
               <div className="flex items-center justify-between gap-2 text-[12px]">
                 <label htmlFor="paste-bot-code" style={{ color: 'var(--text-muted)' }}>
-                  Python bot function <span className="font-code">(gw, symbol, size)</span>
+                  Supports <span className="font-code">(gw, symbol, size)</span> or Delta REST{' '}
+                  <span className="font-code">run(api, ...)</span>
+                  {uploadCode.trim() ? ` · ${uploadCode.split(/\r?\n/).length} lines ready` : ''}
                 </label>
                 <button
                   type="button"
@@ -417,18 +361,18 @@ export const PageBot: React.FC<PageBotProps> = ({
               </div>
               <textarea
                 id="paste-bot-code"
-                rows={6}
+                rows={9}
                 value={uploadCode}
                 onChange={(e) => {
                   setUploadCode(e.target.value);
+                  setAttachedFileName(null);
                   if (uploadError) setUploadError(null);
                 }}
                 placeholder={[
-                  'def my_bot(gw, symbol, size):',
-                  '    try:',
-                  '        return gw.place(symbol, size)',
-                  '    except TimeoutError:',
-                  '        return gw.place(symbol, size)',
+                  'Paste your Python trading bot here, then click Upload...',
+                  '',
+                  'def run(api, qty_btc, limit_price, stop_price, signal_id, sleep):',
+                  '    ...',
                 ].join('\n')}
                 spellCheck={false}
                 className="font-code w-full rounded-lg border p-2.5 text-[12.5px] leading-5"
@@ -450,7 +394,7 @@ export const PageBot: React.FC<PageBotProps> = ({
               type="text"
               value={uploadName}
               onChange={(e) => setUploadName(e.target.value)}
-              placeholder="Bot name"
+              placeholder="Bot name (optional)"
               className="min-w-0 flex-1 rounded-lg border px-3 py-1.5 text-[13.5px]"
               style={{
                 backgroundColor: 'var(--surface)',
@@ -460,11 +404,11 @@ export const PageBot: React.FC<PageBotProps> = ({
             />
             <MotionButton
               type="submit"
-              variant="secondary"
+              variant="primary"
               loading={uploading}
               feedback={uploadFeedback}
             >
-              {uploadMode === 'paste' ? 'Add bot' : 'Upload'}
+              Upload
             </MotionButton>
           </div>
 
@@ -473,7 +417,136 @@ export const PageBot: React.FC<PageBotProps> = ({
               {uploadError}
             </p>
           )}
+
+          {confirmation && uploadedBots.some((b) => b.id === confirmation.botId) && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mt-3 rounded-lg border p-3"
+              style={{
+                backgroundColor: 'var(--pass-soft)',
+                borderColor: 'var(--pass-border)',
+              }}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <CheckCircle2
+                    className="mt-0.5 h-4 w-4 shrink-0"
+                    style={{ color: 'var(--pass-text)' }}
+                    aria-hidden="true"
+                  />
+                  <div className="space-y-1 text-[13px]">
+                    <p className="font-semibold" style={{ color: 'var(--pass-text)' }}>
+                      {confirmation.sourceKind === 'file' && confirmation.fileName
+                        ? `Code accepted — ${confirmation.fileName} uploaded`
+                        : `Code accepted — ${confirmation.name} uploaded`}
+                    </p>
+                    <p style={{ color: 'var(--text)' }}>
+                      {confirmation.lineCount} lines ·{' '}
+                      {confirmation.entryFunction ? (
+                        <>
+                          Entry <span className="font-code">{confirmation.entryFunction}()</span> (
+                          {confirmation.adapterMode === 'delta_rest' ? 'Delta REST adapter' : 'Gateway'})
+                        </>
+                      ) : (
+                        'Validated for sandbox'
+                      )}{' '}
+                      ·{' '}
+                      {confirmation.findingsCount === 0
+                        ? '0 scan warnings'
+                        : `${confirmation.findingsCount} code-scan finding${confirmation.findingsCount === 1 ? '' : 's'}`}
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                <span className="font-code text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                  ID: {confirmation.botId}
+                </span>
+                <button
+                  type="button"
+                  onClick={onProceedToScenario}
+                  className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12.5px] font-semibold"
+                  style={{
+                    backgroundColor: 'var(--accent)',
+                    color: '#0b0e14',
+                  }}
+                >
+                  <span>Choose what to test</span>
+                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
         </form>
+
+        {/* Uploaded bots only (sample bots can be chosen after clicking "Choose what to test") */}
+        {uploadedBots.length > 0 && (
+          <div className="space-y-2 pt-1">
+            <div className="text-[12.5px] font-medium" style={{ color: 'var(--text-muted)' }}>
+              Uploaded bots ({uploadedBots.length})
+            </div>
+            {uploadedBots.map((bot) => {
+              const selected = bot.id === selectedBotId;
+              return (
+                <div
+                  key={bot.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border p-3 transition-colors"
+                  style={{
+                    backgroundColor: selected ? 'var(--accent-soft)' : 'var(--surface-elevated)',
+                    borderColor: selected ? 'var(--accent)' : 'var(--border)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectBot(bot.id);
+                      if (isNarrow) setMobileTab('code');
+                    }}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="truncate text-[14px] font-semibold" style={{ color: 'var(--text)' }}>
+                        {bot.name}
+                      </span>
+                      <span
+                        className="shrink-0 rounded-full border px-2 py-0.5 text-[11.5px] font-medium"
+                        style={{
+                          backgroundColor: 'var(--accent-soft)',
+                          borderColor: 'var(--accent-border)',
+                          color: 'var(--accent)',
+                        }}
+                      >
+                        {selected ? 'Active' : 'Uploaded'}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
+                      {bot.line_count ? `${bot.line_count} lines` : 'Custom Python bot'}
+                      {bot.entry_function ? ` · ${bot.entry_function}()` : ''}
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (confirmation?.botId === bot.id) setConfirmation(null);
+                      onDeleteUploadedBot(bot.id);
+                    }}
+                    className="shrink-0 rounded-lg border p-2 transition-colors hover:opacity-80"
+                    style={{
+                      backgroundColor: 'var(--surface)',
+                      borderColor: 'var(--border)',
+                      color: 'var(--fail-text)',
+                    }}
+                    aria-label={`Delete ${bot.name}`}
+                    title={`Delete ${bot.name}`}
+                  >
+                    <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -495,17 +568,17 @@ export const PageBot: React.FC<PageBotProps> = ({
                 borderColor: 'var(--border)',
                 color: 'var(--text)',
               }}
-              title="Expand bot library"
+              title="Expand code upload panel"
             >
               <PanelLeftOpen className="inline h-3.5 w-3.5 mr-1" aria-hidden="true" />
-              Bots
+              Upload
             </button>
           )}
           <FileCode className="h-4 w-4" style={{ color: 'var(--text-muted)' }} aria-hidden="true" />
           <span className="text-[14.5px] font-semibold" style={{ color: 'var(--text)' }}>
-            {botDetails?.name ?? getBotMeta(selectedBotId).name}
+            {selectedBotId && botDetails ? botDetails.name : 'Code & analysis'}
           </span>
-          {(botDetails?.risky_lines?.length ?? 0) > 0 && (
+          {selectedBotId && (botDetails?.risky_lines?.length ?? 0) > 0 && (
             <span
               className="rounded-full border px-2.5 py-0.5 text-[12px] font-medium"
               style={{
@@ -533,72 +606,85 @@ export const PageBot: React.FC<PageBotProps> = ({
       </div>
 
       {/* Vertical split inside right pane: Code Viewer (top) + Code scan (bottom) */}
-      <div className="flex min-h-0 flex-1 flex-col">
-        <div className="min-h-0 flex-[3] overflow-hidden border-b" style={{ borderColor: 'var(--border)' }}>
-          {loadingBot ? (
-            <div className="p-4 text-[14px]" style={{ color: 'var(--text-muted)' }}>
-              Loading bot source...
-            </div>
-          ) : (
-            <CodeViewer
-              code={botDetails?.code ?? ''}
-              riskyLines={botDetails?.risky_lines ?? []}
-            />
-          )}
+      {!selectedBotId && !loadingBot ? (
+        <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+          <Code2 className="h-9 w-9" style={{ color: 'var(--accent)' }} aria-hidden="true" />
+          <h3 className="mt-3 text-[16px] font-semibold" style={{ color: 'var(--text)' }}>
+            Paste or upload your Python bot first
+          </h3>
+          <p className="mt-1.5 max-w-md text-[14px]" style={{ color: 'var(--text-secondary)' }}>
+            Paste your bot code on the top left (or pick a <span className="font-code">.py</span> file) and click{' '}
+            <strong>Upload</strong>. Once accepted, your source lines and code-scan findings appear right here, and you can choose which scenario to test next.
+          </p>
         </div>
-
-        <div className="min-h-0 flex-[2] overflow-y-auto p-4">
-          <div className="flex items-center gap-2">
-            <Code2 className="h-4 w-4" style={{ color: 'var(--accent)' }} aria-hidden="true" />
-            <h3 className="text-[15px] font-semibold" style={{ color: 'var(--text)' }}>
-              Code scan
-            </h3>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="min-h-0 flex-[3] overflow-hidden border-b" style={{ borderColor: 'var(--border)' }}>
+            {loadingBot ? (
+              <div className="p-4 text-[14px]" style={{ color: 'var(--text-muted)' }}>
+                Loading bot source...
+              </div>
+            ) : (
+              <CodeViewer
+                code={botDetails?.code ?? ''}
+                riskyLines={botDetails?.risky_lines ?? []}
+              />
+            )}
           </div>
 
-          {findings.length === 0 ? (
-            <div
-              className="mt-2.5 flex items-start gap-2 rounded-lg border p-3 text-[13.5px]"
-              style={{
-                backgroundColor: 'var(--pass-soft)',
-                borderColor: 'var(--pass-border)',
-                color: 'var(--pass-text)',
-              }}
-            >
-              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>No obvious retry or silent-failure bugs flagged in this bot.</span>
+          <div className="min-h-0 flex-[2] overflow-y-auto p-4">
+            <div className="flex items-center gap-2">
+              <Code2 className="h-4 w-4" style={{ color: 'var(--accent)' }} aria-hidden="true" />
+              <h3 className="text-[15px] font-semibold" style={{ color: 'var(--text)' }}>
+                Code scan
+              </h3>
             </div>
-          ) : (
-            <ul className="mt-2.5 space-y-2">
-              {findings.map((f, idx) => (
-                <li
-                  key={`${f.rule}-${f.line}-${idx}`}
-                  className="rounded-lg border px-3.5 py-2.5"
-                  style={{
-                    backgroundColor: 'var(--warn-soft)',
-                    borderColor: 'var(--warn-border)',
-                  }}
-                >
-                  <div className="flex items-center gap-2 text-[12.5px] font-semibold" style={{ color: 'var(--warn-text)' }}>
-                    <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>
-                      Line <span className="font-mono-num">{f.line}</span>
-                    </span>
-                  </div>
-                  <p className="mt-0.5 text-[13.5px]" style={{ color: 'var(--text)' }}>
-                    {formatRuleFinding(f.rule, f.message)}
-                  </p>
-                </li>
-              ))}
-            </ul>
-          )}
 
-          {scanLimits && (
-            <p className="mt-3 text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
-              {scanLimits.replace(/\bAST\b/g, 'code scan').replace(/\bStatic analysis\b/g, 'Code scan')}
-            </p>
-          )}
+            {findings.length === 0 ? (
+              <div
+                className="mt-2.5 flex items-start gap-2 rounded-lg border p-3 text-[13.5px]"
+                style={{
+                  backgroundColor: 'var(--pass-soft)',
+                  borderColor: 'var(--pass-border)',
+                  color: 'var(--pass-text)',
+                }}
+              >
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>No obvious retry or silent-failure bugs flagged in this bot.</span>
+              </div>
+            ) : (
+              <ul className="mt-2.5 space-y-2">
+                {findings.map((f, idx) => (
+                  <li
+                    key={`${f.rule}-${f.line}-${idx}`}
+                    className="rounded-lg border px-3.5 py-2.5"
+                    style={{
+                      backgroundColor: 'var(--warn-soft)',
+                      borderColor: 'var(--warn-border)',
+                    }}
+                  >
+                    <div className="flex items-center gap-2 text-[12.5px] font-semibold" style={{ color: 'var(--warn-text)' }}>
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        Line <span className="font-mono-num">{f.line}</span>
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[13.5px]" style={{ color: 'var(--text)' }}>
+                      {formatRuleFinding(f.rule, f.message)}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {scanLimits && (
+              <p className="mt-3 text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
+                {scanLimits.replace(/\bAST\b/g, 'code scan').replace(/\bStatic analysis\b/g, 'Code scan')}
+              </p>
+            )}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 
@@ -619,7 +705,7 @@ export const PageBot: React.FC<PageBotProps> = ({
               color: 'var(--text)',
             }}
           >
-            Bots & upload
+            Upload code
           </button>
           <button
             type="button"

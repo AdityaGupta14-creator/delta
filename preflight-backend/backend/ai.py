@@ -3,7 +3,7 @@ import json
 import os
 import requests
 
-ALLOWED_SCENARIOS = ["reply_lost", "never_arrived", "exchange_down", "late_arrival", "rejected"]
+ALLOWED_SCENARIOS = ["reply_lost", "never_arrived", "exchange_down", "late_arrival", "rejected", "error_but_kept"]
 ALLOWED_FIX_BOTS = ["wait_recheck", "capped_retry", "check_first", "stop_and_alert"]
 
 
@@ -105,6 +105,7 @@ def default_policy_for(fault: str, current_bot_id: str) -> str:
         "rejected": "capped_retry",
         "never_arrived": "check_first",
         "exchange_down": "check_first",
+        "error_but_kept": "stop_and_alert",
     }
     candidate = mapping.get(fault, "wait_recheck")
     if candidate != current_bot_id:
@@ -175,4 +176,32 @@ def analyze(code: str, findings: list[dict], result: dict, fault: str, current_b
     policy = d.get("suggested_policy")
     if policy not in allowed_fixes:
         d["suggested_policy"] = default_policy_for(fault, current_bot_id)
+    return d
+
+
+def propose_code_fix(code: str, findings: list[dict], fault: str, summary: str) -> dict | None:
+    """Ask the configured AI model for a minimal patch to the user's own code."""
+    if not configured():
+        return None
+    slim_findings = [
+        {"rule": f["rule"], "line": f["line"], "message": f["message"]}
+        for f in findings
+    ]
+    d = _ask(
+        "You minimally patch Python trading-bot code to fix safety bugs. Keep the user's function names, "
+        "signatures, and unrelated logic intact. Never add unauthorized imports (only math, time, typing, "
+        "dataclasses, json, decimal allowed). Reply with JSON only.",
+        "Original Python code:\n"
+        + code
+        + "\n\nScenario failed: "
+        + fault
+        + "\nOutcome: "
+        + summary
+        + "\nStatic findings: "
+        + json.dumps(slim_findings)
+        + '\n\nReply as {"fixed_code": "<complete updated python file>", "explanation": "one sentence explaining what changed"}.',
+        max_tokens=1600,
+    )
+    if not isinstance(d, dict) or not isinstance(d.get("fixed_code"), str):
+        return None
     return d

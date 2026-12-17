@@ -29,6 +29,7 @@ export interface ScenarioSpec {
 
 export interface ConfigResponse {
   mode: 'mock' | 'demo';
+  data_source?: 'demo' | 'csv' | 'mock';
   environment: string;
   ai_configured: boolean;
   max_size: number;
@@ -72,6 +73,9 @@ export interface BotDetailsResponse {
   kind: string;
   parent_id?: string | null;
   code: string;
+  entry_function?: string | null;
+  adapter_mode?: 'gateway' | 'delta_rest';
+  line_count?: number;
   risky_lines: [number, number][];
   findings: AstFinding[];
   recommended_tests: string[];
@@ -175,6 +179,25 @@ export interface CodeChangeItem {
   scenario: string;
 }
 
+export interface RawEvidenceOrder extends BackendOrder {
+  source?: string;
+  reduce_only?: boolean;
+  reason?: string;
+}
+
+export interface RawEvidence {
+  data_source: 'demo' | 'csv' | 'mock' | string;
+  run_id: string;
+  symbol: string;
+  expected_side: string;
+  open_count?: number;
+  history_count?: number;
+  raw_orders: RawEvidenceOrder[];
+  counted_orders: RawEvidenceOrder[];
+  excluded_orders: RawEvidenceOrder[];
+  error?: string;
+}
+
 export interface BackendAiInfo {
   available: boolean;
   test_reason: string;
@@ -182,8 +205,13 @@ export interface BackendAiInfo {
   explanation: string;
   suggested_fix: {
     policy: string;
+    is_replacement?: boolean;
+    replacement_name?: string;
+    validated?: boolean;
+    no_safe_fix?: boolean;
+    manual_guidance?: string[];
     diff: string;
-    suggested_code?: string;
+    suggested_code?: string | null;
     changes?: CodeChangeItem[];
     explanation: string;
   } | null;
@@ -208,6 +236,7 @@ export interface BackendRunResult {
   verdict: BackendVerdict | null;
   reason?: string;
   summary?: string;
+  warnings?: string[];
   orders_found: number | null;
   expected_orders: number;
   events: BackendEvent[];
@@ -216,6 +245,7 @@ export interface BackendRunResult {
   console_logs: BackendConsoleLog[];
   errors: BackendErrorRecord[];
   orders: BackendOrder[];
+  raw_evidence?: RawEvidence;
   findings: AstFinding[];
   source?: {
     filename: string;
@@ -239,4 +269,9 @@ export interface UploadedBotRecord {
   id: string;
   name: string;
   code: string;
+  sourceKind?: 'file' | 'paste';
+  fileName?: string;
+  entry_function?: string | null;
+  adapter_mode?: 'gateway' | 'delta_rest';
+  line_count?: number;
 }

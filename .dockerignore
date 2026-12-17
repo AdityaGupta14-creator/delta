@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+!.env.example
+!.env.production
+*.csv
+futures-trades-monthly-BTCUSD-2026-12.csv
+node_modules
+__pycache__
+.pytest_cache
+dist
+*.log
+.vscode
+.idea

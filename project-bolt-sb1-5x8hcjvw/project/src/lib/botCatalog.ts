@@ -9,7 +9,7 @@ export interface FailureScenarioMeta {
   id: string;
   title: string;
   description: string;
-  icon: 'reply_lost' | 'never_arrived' | 'exchange_down' | 'late_arrival' | 'rejected';
+  icon: 'reply_lost' | 'never_arrived' | 'exchange_down' | 'late_arrival' | 'rejected' | 'error_but_kept';
 }
 
 export const BUILTIN_BOT_IDS = [
@@ -91,6 +91,12 @@ export const FAILURE_SCENARIOS: FailureScenarioMeta[] = [
     description: 'The exchange rejects the order due to a rate limit or temporary error.',
     icon: 'rejected',
   },
+  {
+    id: 'error_but_kept',
+    title: 'Error, but the order went through',
+    description: 'Delta accepted and saved the order, then sent back an error response.',
+    icon: 'error_but_kept',
+  },
 ];
 
 export const SPECIAL_SCENARIOS = {
@@ -140,6 +146,10 @@ export function formatRuleFinding(rule: string, message: string): string {
       return `Error handler hides the failure without alerting you (${cleanMsg})`;
     case 'R6':
       return `Retries happen immediately with no pause (${cleanMsg})`;
+    case 'R7':
+      return `Invalid order size (${cleanMsg})`;
+    case 'R8':
+      return `Order result is not verified (${cleanMsg})`;
     default:
       return cleanMsg;
   }

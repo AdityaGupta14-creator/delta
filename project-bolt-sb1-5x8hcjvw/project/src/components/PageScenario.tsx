@@ -17,12 +17,16 @@ import {
   WifiOff,
   XCircle,
 } from 'lucide-react';
-import type { ContractConfig, PrecheckItem } from '../lib/types';
-import { FAILURE_SCENARIOS, SPECIAL_SCENARIOS } from '../lib/botCatalog';
+import type { BotSummary, ContractConfig, PrecheckItem, UploadedBotRecord } from '../lib/types';
+import { BUILTIN_BOT_IDS, FAILURE_SCENARIOS, SPECIAL_SCENARIOS, getBotMeta } from '../lib/botCatalog';
 import { ResizableHandle } from './ResizableHandle';
 
 interface PageScenarioProps {
   isNarrow: boolean;
+  bots: BotSummary[];
+  uploadedBots: UploadedBotRecord[];
+  selectedBotId: string;
+  onSelectBot: (id: string) => void;
   selectedFault: string;
   onSelectFault: (fault: string) => void;
   recommendedTests: string[];
@@ -61,11 +65,17 @@ function ScenarioIcon({
       return <Clock className="h-5 w-5" style={{ color }} aria-hidden="true" />;
     case 'rejected':
       return <Ban className="h-5 w-5" style={{ color }} aria-hidden="true" />;
+    case 'error_but_kept':
+      return <AlertTriangle className="h-5 w-5" style={{ color }} aria-hidden="true" />;
   }
 }
 
 export const PageScenario: React.FC<PageScenarioProps> = ({
   isNarrow,
+  bots,
+  uploadedBots,
+  selectedBotId,
+  onSelectBot,
   selectedFault,
   onSelectFault,
   recommendedTests,
@@ -91,6 +101,23 @@ export const PageScenario: React.FC<PageScenarioProps> = ({
   const [mobileTab, setMobileTab] = useState<'scenarios' | 'settings'>('scenarios');
 
   const recSet = useMemo(() => new Set(recommendedTests), [recommendedTests]);
+
+  const selectableBots = useMemo(() => {
+    const byId = new Map(bots.map((b) => [b.id, b]));
+    const uploadedOptions = uploadedBots.map((u) => ({
+      id: u.id,
+      label: `${u.name} (Uploaded)`,
+    }));
+    const sampleOptions = BUILTIN_BOT_IDS.map((id) => {
+      const existing = byId.get(id);
+      const meta = getBotMeta(id, existing?.name);
+      return {
+        id,
+        label: `${meta.name} (${meta.safety})`,
+      };
+    });
+    return [...uploadedOptions, ...sampleOptions];
+  }, [bots, uploadedBots]);
 
   const previewChecks: PrecheckItem[] = useMemo(() => {
     if (backendChecks && backendChecks.length > 0) {
@@ -377,7 +404,7 @@ export const PageScenario: React.FC<PageScenarioProps> = ({
           </div>
         )}
 
-        {/* Order fields */}
+        {/* Bot & Order fields */}
         <div
           className="space-y-3.5 rounded-xl border p-4"
           style={{
@@ -385,6 +412,33 @@ export const PageScenario: React.FC<PageScenarioProps> = ({
             borderColor: 'var(--border)',
           }}
         >
+          <div>
+            <label
+              htmlFor="p2-bot"
+              className="mb-1 block text-[13.5px] font-medium"
+              style={{ color: 'var(--text)' }}
+            >
+              Bot to test
+            </label>
+            <select
+              id="p2-bot"
+              value={selectedBotId || 'blind_retry'}
+              onChange={(e) => onSelectBot(e.target.value)}
+              className="w-full rounded-lg border px-3 py-2 text-[14px]"
+              style={{
+                backgroundColor: 'var(--surface)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text)',
+              }}
+            >
+              {selectableBots.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
           <div>
             <label
               htmlFor="p2-contract"

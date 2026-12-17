@@ -1,6 +1,8 @@
 """Sample and uploaded trading bots. The source shown in the app is their real inspect.getsource."""
+from collections import OrderedDict
 import difflib
 import inspect
+import os
 import textwrap
 import uuid
 
@@ -128,8 +130,24 @@ BOTS = {
     "safe_preflight": {"name": "Hardened Bot B", "fn": safe_preflight_bot, "version": "Corrected v2.0", "kind": "builtin_fix"},
 }
 
-UPLOADED_BOTS: dict[str, dict] = {}
-BOT_B_VERSIONS: dict[str, dict] = {}
+UPLOADED_BOTS: OrderedDict[str, dict] = OrderedDict()
+BOT_B_VERSIONS: OrderedDict[str, dict] = OrderedDict()
+
+
+def _max_uploaded_bots() -> int:
+    return max(1, int(os.getenv("MAX_UPLOADED_BOTS", "100")))
+
+
+def _max_bot_b_versions() -> int:
+    return max(1, int(os.getenv("MAX_BOT_B_VERSIONS", "200")))
+
+
+def _lru_put(store: OrderedDict, key: str, value: dict, cap: int) -> None:
+    if key in store:
+        store.move_to_end(key)
+    store[key] = value
+    while len(store) > cap:
+        store.popitem(last=False)
 
 
 def list_selectable_bots() -> list[dict]:
@@ -144,28 +162,43 @@ def list_selectable_bots() -> list[dict]:
     return items
 
 
-def register_uploaded_bot(name: str, code: str) -> dict:
-    from sandbox import validate_safe_for_sandbox
+def register_uploaded_bot(name: str, code: str, owner_ip: str = "x") -> dict:
+    from sandbox import detect_bot_entrypoint, validate_safe_for_sandbox
 
     ok, err = validate_safe_for_sandbox(code)
     if not ok:
         raise ValueError(err or "Invalid Python bot code.")
+    entry_fn, adapter_mode = detect_bot_entrypoint(code)
+    line_count = len(code.splitlines())
     bot_id = "upload_" + uuid.uuid4().hex[:8]
     clean_name = name.strip() or f"Uploaded Bot ({bot_id})"
     analysis = analyze_source(code)
-    UPLOADED_BOTS[bot_id] = {
-        "id": bot_id,
-        "name": clean_name,
-        "code": code,
-        "version": "Original v1.0",
-        "kind": "uploaded",
-        "parent_id": None,
-    }
+    _lru_put(
+        UPLOADED_BOTS,
+        bot_id,
+        {
+            "id": bot_id,
+            "name": clean_name,
+            "code": code,
+            "version": "Original v1.0",
+            "kind": "uploaded",
+            "parent_id": None,
+            "owner_ip": owner_ip,
+            "entry_function": entry_fn,
+            "adapter_mode": adapter_mode,
+            "line_count": line_count,
+        },
+        _max_uploaded_bots(),
+    )
     return {
         "id": bot_id,
         "name": clean_name,
         "version": "Original v1.0",
+        "kind": "uploaded",
         "code": code,
+        "entry_function": entry_fn,
+        "adapter_mode": adapter_mode,
+        "line_count": line_count,
         "risky_lines": analysis["risky_lines"],
         "findings": analysis["findings"],
         "recommended_tests": analysis["recommended_tests"],
@@ -174,22 +207,64 @@ def register_uploaded_bot(name: str, code: str) -> dict:
     }
 
 
-def create_bot_b_version(original_bot_id: str, target_policy: str = "wait_recheck") -> str:
-    """Create a separate Bot B version referencing the suggested bot without overwriting Bot A."""
+def count_uploads_for_owner(owner_ip: str) -> int:
+    return sum(1 for v in UPLOADED_BOTS.values() if v.get("owner_ip") == owner_ip)
+
+
+def delete_uploaded_bot(bot_id: str) -> bool:
+    if bot_id in UPLOADED_BOTS:
+        del UPLOADED_BOTS[bot_id]
+        return True
+    return False
+
+
+def create_bot_b_version(
+    original_bot_id: str,
+    target_policy: str = "wait_recheck",
+    custom_code: str | None = None,
+) -> str:
+    """Create a separate Bot B version (either custom patched code or safer built-in replacement) without overwriting Bot A."""
     orig = get_bot(original_bot_id)
-    target = target_policy if target_policy in BOTS else "wait_recheck"
     new_id = f"bot_b_{uuid.uuid4().hex[:6]}"
+    if custom_code:
+        from sandbox import detect_bot_entrypoint
+
+        entry_fn, adapter_mode = detect_bot_entrypoint(custom_code)
+        _lru_put(
+            BOT_B_VERSIONS,
+            new_id,
+            {
+                "id": new_id,
+                "name": f"{orig['name']} (Patched Bot B)",
+                "code": custom_code,
+                "version": "Patched v2.0 (Bot B)",
+                "kind": "bot_b",
+                "parent_id": original_bot_id,
+                "policy_id": "custom_patch",
+                "entry_function": entry_fn,
+                "adapter_mode": adapter_mode,
+            },
+            _max_bot_b_versions(),
+        )
+        return new_id
+
+    target = target_policy if target_policy in BOTS else "wait_recheck"
     target_code = _source(target)
-    BOT_B_VERSIONS[new_id] = {
-        "id": new_id,
-        "name": f"{orig['name']} -> {BOTS[target]['name']} (Bot B)",
-        "code": target_code,
-        "version": "Corrected v2.0 (Bot B)",
-        "kind": "bot_b",
-        "parent_id": original_bot_id,
-        "policy_id": target,
-        "fn": BOTS[target]["fn"],
-    }
+    _lru_put(
+        BOT_B_VERSIONS,
+        new_id,
+        {
+            "id": new_id,
+            "name": f"{orig['name']} -> {BOTS[target]['name']} (Bot B)",
+            "code": target_code,
+            "version": "Corrected v2.0 (Bot B)",
+            "kind": "bot_b",
+            "parent_id": original_bot_id,
+            "policy_id": target,
+            "fn": BOTS[target]["fn"],
+        },
+        _max_bot_b_versions(),
+    )
     return new_id
 
 

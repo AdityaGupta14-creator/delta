@@ -62,7 +62,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     return () => document.removeEventListener('mousedown', onDocClick);
   }, [popoverOpen]);
 
-  const isDemo = connectionMode === 'demo' || connectionMode === 'csv';
+  const isDemo = connectionMode === 'demo';
   const isError = connectionMode === 'error';
 
   return (
@@ -160,7 +160,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             />
             <span>
               {connectionMode === 'csv'
-                ? 'Delta trade CSV data'
+                ? 'Delta trade CSV replay'
                 : isDemo
                   ? 'Connected to Delta demo exchange'
                   : isError

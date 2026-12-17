@@ -1,7 +1,9 @@
 """Delta Exchange client: real demo (testnet) calls, or an in-memory fake when DELTA_MOCK=1."""
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
+import logging
 import os
 import random
 import threading
@@ -10,6 +12,8 @@ from urllib.parse import urlencode
 import requests
 
 import csv_data
+
+logger = logging.getLogger("preflight.delta")
 
 MOCK = os.getenv("DELTA_MOCK") == "1"
 BASE = os.getenv("DELTA_BASE_URL", "https://cdn-ind.testnet.deltaex.org")
@@ -20,12 +24,63 @@ class DeltaError(Exception):
     pass
 
 
+_mock_ctx = threading.local()
+
+
 def is_mock() -> bool:
+    if getattr(_mock_ctx, "active", False):
+        return True
     return os.getenv("DELTA_MOCK") == "1" or MOCK
 
 
 def is_csv_mode() -> bool:
     return not is_mock() and csv_data.is_configured()
+
+
+def current_data_source() -> str:
+    if is_mock():
+        return "mock"
+    if is_csv_mode():
+        return "csv"
+    return "demo"
+
+
+@contextmanager
+def isolated_mock_exchange():
+    """Run deterministic verification on an isolated thread-local order book with zero side effects."""
+    prev_active = getattr(_mock_ctx, "active", False)
+    prev_orders = getattr(_mock_ctx, "orders", None)
+    _mock_ctx.active = True
+    _mock_ctx.orders = []
+    try:
+        yield
+    finally:
+        _mock_ctx.active = prev_active
+        _mock_ctx.orders = prev_orders
+
+
+def capture_mock_context():
+    return (
+        bool(getattr(_mock_ctx, "active", False)),
+        getattr(_mock_ctx, "orders", None),
+    )
+
+
+@contextmanager
+def use_mock_context(ctx):
+    active, orders = ctx
+    if not active:
+        yield
+        return
+    prev_active = getattr(_mock_ctx, "active", False)
+    prev_orders = getattr(_mock_ctx, "orders", None)
+    _mock_ctx.active = active
+    _mock_ctx.orders = orders
+    try:
+        yield
+    finally:
+        _mock_ctx.active = prev_active
+        _mock_ctx.orders = prev_orders
 
 
 def _call(method, path, params=None, body=None, signed=False, base=None):
@@ -63,8 +118,8 @@ def _call(method, path, params=None, body=None, signed=False, base=None):
     return payload.get("result")
 
 
-def _norm(o):
-    return {
+def _norm(o, source: str | None = None):
+    out = {
         "id": str(o.get("id")),
         "client_order_id": o.get("client_order_id"),
         "side": o.get("side"),
@@ -72,7 +127,13 @@ def _norm(o):
         "price": o.get("average_fill_price") or o.get("limit_price"),
         "state": o.get("state"),
         "time": o.get("created_at"),
+        "reduce_only": bool(o.get("reduce_only", False)),
     }
+    if o.get("product_symbol"):
+        out["product_symbol"] = o.get("product_symbol")
+    if source is not None:
+        out["source"] = source
+    return out
 
 
 # ---------- in-memory fake exchange (development/tests only) ----------
@@ -153,48 +214,108 @@ def available_balance() -> float | None:
     return None
 
 
-def place_order(symbol: str, size: int, cid: str, side: str = "buy"):
+def place_order(symbol: str, size: int, cid: str, side: str = "buy", reduce_only: bool = False):
     if is_mock() or is_csv_mode():
         tick = csv_data.current_tick(symbol) if is_csv_mode() else None
         fill_price = tick["price"] if tick else mark_price(symbol)
         created = (tick["timestamp"] if tick and tick.get("timestamp") else time.strftime("%Y-%m-%dT%H:%M:%S"))
+        src = "csv" if is_csv_mode() else "mock"
+        o = {
+            "id": random.randint(10**8, 10**9),
+            "product_symbol": symbol,
+            "client_order_id": cid,
+            "side": side,
+            "size": size,
+            "average_fill_price": str(round(float(fill_price), 2)),
+            "state": "closed",
+            "created_at": created,
+            "reduce_only": bool(reduce_only),
+        }
+        tl_orders = getattr(_mock_ctx, "orders", None) if getattr(_mock_ctx, "active", False) else None
+        if tl_orders is not None:
+            tl_orders.append(o)
+            return _norm(o, source=src)
         with _lock:
-            o = {
-                "id": random.randint(10**8, 10**9),
-                "client_order_id": cid,
-                "side": side,
-                "size": size,
-                "average_fill_price": str(round(float(fill_price), 2)),
-                "state": "closed",
-                "created_at": created,
-            }
             _orders.append(o)
-            return _norm(o)
-    body = {"product_symbol": symbol, "size": size, "side": side, "order_type": "market_order", "client_order_id": cid}
-    return _norm(_call("POST", "/v2/orders", body=body, signed=True))
+            max_orders = max(50, int(os.getenv("MAX_MOCK_ORDERS", "500")))
+            if len(_orders) > max_orders:
+                del _orders[:-max_orders]
+            return _norm(o, source=src)
+    body = {
+        "product_symbol": symbol,
+        "size": size,
+        "side": side,
+        "order_type": "market_order",
+        "client_order_id": cid,
+        "reduce_only": bool(reduce_only),
+    }
+    return _norm(_call("POST", "/v2/orders", body=body, signed=True), source="open")
+
+
+def list_orders_detailed(symbol: str) -> dict:
+    """Read open + history orders from the configured exchange source, deduplicated by order ID."""
+    ds = current_data_source()
+    if is_mock() or is_csv_mode():
+        tl_orders = getattr(_mock_ctx, "orders", None) if getattr(_mock_ctx, "active", False) else None
+        if tl_orders is not None:
+            rows = [_norm(o, source="mock") for o in tl_orders]
+            return {"data_source": "mock", "orders": rows, "open_count": len(rows), "history_count": 0}
+        with _lock:
+            rows = [
+                _norm(o, source=ds)
+                for o in _orders
+                if (o.get("product_symbol") or symbol) == symbol
+            ]
+        return {"data_source": ds, "orders": rows, "open_count": len(rows), "history_count": 0}
+
+    pid = product(symbol)["id"]
+    seen: dict[str, dict] = {}
+    open_rows = _call("GET", "/v2/orders", params={"product_ids": pid, "page_size": 100}, signed=True) or []
+    for o in open_rows:
+        oid = str(o.get("id"))
+        seen[oid] = _norm(o, source="open")
+
+    hist_rows = _call("GET", "/v2/orders/history", params={"product_ids": pid, "page_size": 100}, signed=True) or []
+    for o in hist_rows:
+        oid = str(o.get("id"))
+        src = "open+history" if oid in seen else "history"
+        normed = _norm(o, source=src)
+        seen[oid] = normed
+
+    return {
+        "data_source": "demo",
+        "orders": list(seen.values()),
+        "open_count": len(open_rows),
+        "history_count": len(hist_rows),
+    }
 
 
 def list_orders(symbol: str):
     """Open orders plus recent order history for one contract."""
-    if is_mock() or is_csv_mode():
-        with _lock:
-            return [_norm(o) for o in _orders]
-    pid = product(symbol)["id"]
-    seen = {}
-    for path in ("/v2/orders", "/v2/orders/history"):
-        rows = _call("GET", path, params={"product_ids": pid, "page_size": 100}, signed=True) or []
-        for o in rows:
-            seen[str(o.get("id"))] = _norm(o)
-    return list(seen.values())
+    return list_orders_detailed(symbol)["orders"]
 
 
-def close_position(symbol: str, size: int, side: str = "sell"):
+def close_position(symbol: str, size: int, side: str = "sell", client_order_id: str | None = None):
     """Best effort: flatten what the test placed so the demo account stays flat."""
     if is_mock() or is_csv_mode():
         return True
-    try:
-        body = {"product_symbol": symbol, "size": size, "side": side, "order_type": "market_order", "reduce_only": "true"}
-        _call("POST", "/v2/orders", body=body, signed=True)
-        return True
-    except DeltaError:
-        return False
+    last_err = None
+    cleanup_cid = client_order_id or f"cleanup-{int(time.time() * 1000)}"
+    for reduce_val in (True, "true"):
+        try:
+            body = {
+                "product_symbol": symbol,
+                "size": size,
+                "side": side,
+                "order_type": "market_order",
+                "reduce_only": reduce_val,
+                "client_order_id": cleanup_cid,
+            }
+            _call("POST", "/v2/orders", body=body, signed=True)
+            logger.info("close_position succeeded with reduce_only=%r (%s)", reduce_val, type(reduce_val).__name__)
+            return True
+        except DeltaError as e:
+            last_err = e
+            logger.warning("close_position failed with reduce_only=%r: %s", reduce_val, e)
+    logger.error("close_position failed after boolean and string reduce_only fallback: %s", last_err)
+    return False
