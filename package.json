@@ -9,6 +9,7 @@
     "project-bolt-sb1-5x8hcjvw/project"
   ],
   "scripts": {
+    "start": "python start.py",
     "dev": "npm --workspace=project-bolt-sb1-5x8hcjvw/project run dev",
     "build": "npm --workspace=project-bolt-sb1-5x8hcjvw/project run build",
     "lint": "npm --workspace=project-bolt-sb1-5x8hcjvw/project run lint",

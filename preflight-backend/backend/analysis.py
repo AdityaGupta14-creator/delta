@@ -348,7 +348,36 @@ def analyze_source(code: str) -> dict:
                     and scope_has_lookup
                     and fn_name != "<module>"
                 )
-                if not has_alert_or_log and not has_raise and not has_order_retry and not clears_for_lookup:
+                # If the handler only sets fallback sentinel(s) (e.g. stop = None) and later code in the same
+                # scope checks that variable and runs a recovery order/alert/raise, it is not swallowing silently.
+                assigned_vars: set[str] = set()
+                if node.body and all(
+                    isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and isinstance(stmt.value, ast.Constant)
+                    and stmt.value.value in (None, False)
+                    for stmt in node.body
+                ):
+                    assigned_vars = {stmt.targets[0].id for stmt in node.body}  # type: ignore[union-attr]
+                eh_end = max(getattr(stmt, "end_lineno", stmt.lineno) for stmt in node.body) if node.body else node.lineno
+                later_uses_var = bool(assigned_vars) and any(
+                    isinstance(n, ast.Name)
+                    and isinstance(n.ctx, ast.Load)
+                    and n.id in assigned_vars
+                    and getattr(n, "lineno", 0) > eh_end
+                    for n in ast.walk(scope)
+                )
+                later_recovers = later_uses_var and any(
+                    (
+                        isinstance(n, ast.Call)
+                        and (_is_order_call(n) or _call_name(n) in ALERT_OR_LOG_NAMES)
+                        and getattr(n, "lineno", 0) > eh_end
+                    )
+                    or (isinstance(n, ast.Raise) and getattr(n, "lineno", 0) > eh_end)
+                    for n in ast.walk(scope)
+                )
+                if not has_alert_or_log and not has_raise and not has_order_retry and not clears_for_lookup and not later_recovers:
                     add_finding(
                         "R5",
                         node.lineno,

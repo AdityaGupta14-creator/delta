@@ -1,5 +1,6 @@
 """Runs uploaded Python bot code inside an isolated subprocess with stripped environment."""
 import ast
+import ctypes
 import json
 import os
 import queue
@@ -17,7 +18,11 @@ FORBIDDEN_MODULES = {
     "ctypes", "importlib", "multiprocessing", "threading",
     "requests", "urllib", "http", "ftplib", "pickle", "pty",
 }
-FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "open", "globals", "locals", "vars", "getattr", "setattr"}
+FORBIDDEN_CALLS = {
+    "eval", "exec", "compile", "__import__", "open",
+    "globals", "locals", "vars", "getattr", "setattr",
+    "delattr", "hasattr", "breakpoint", "input", "memoryview",
+}
 
 
 class SandboxError(Exception):
@@ -35,6 +40,55 @@ def _sandbox_timeout() -> float:
 
 def _max_output_bytes() -> int:
     return max(1024, int(os.getenv("SANDBOX_MAX_OUTPUT_BYTES", str(256 * 1024))))
+
+
+def _max_memory_mb() -> int:
+    return max(32, int(os.getenv("SANDBOX_MAX_MEMORY_MB", "128")))
+
+
+def _get_proc_memory_bytes(pid: int) -> int:
+    """Best-effort RSS/private working-set memory check across Windows and Linux."""
+    if sys.platform == "win32":
+        try:
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_uint32),
+                    ("PageFaultCount", ctypes.c_uint32),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            PROCESS_VM_READ = 0x0010
+            handle = ctypes.windll.kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid
+            )
+            if not handle:
+                return 0
+            try:
+                counters = _PROCESS_MEMORY_COUNTERS()
+                counters.cb = ctypes.sizeof(counters)
+                if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                    return max(int(counters.WorkingSetSize), int(counters.PagefileUsage))
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return 0
+        return 0
+    try:
+        with open(f"/proc/{pid}/statm", "r", encoding="utf-8") as f:
+            parts = f.read().split()
+            if len(parts) >= 2:
+                return int(parts[1]) * os.sysconf("SC_PAGE_SIZE")
+    except Exception:
+        return 0
+    return 0
 
 
 def _kill_process_tree(proc: subprocess.Popen) -> None:
@@ -107,10 +161,18 @@ def detect_bot_entrypoint(code: str) -> tuple[str | None, str]:
 
 
 def validate_safe_for_sandbox(code: str) -> tuple[bool, str | None]:
+    if not isinstance(code, str) or not code.strip():
+        return (
+            False,
+            "Bot code is empty. Upload a .py file or paste a bot function such as: def my_bot(gw, symbol, size):",
+        )
+    if "\x00" in code:
+        return False, "Uploaded file contains binary data and is not valid Python source code."
+
     try:
         tree = ast.parse(code)
     except SyntaxError as e:
-        return False, f"Python syntax error at line {e.lineno}: {e.msg}"
+        return False, f"Python syntax error at line {e.lineno}: {e.msg}. Fix the syntax and try again."
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -131,6 +193,35 @@ def validate_safe_for_sandbox(code: str) -> tuple[bool, str | None]:
     funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
     if not funcs:
         return False, "Uploaded file must define at least one bot function (e.g. def my_bot(gw, symbol, size): or def run(api, ...):)."
+
+    entry_name, adapter_mode = detect_bot_entrypoint(code)
+    entry_node = next((f for f in funcs if f.name == entry_name), None)
+    if entry_node is not None:
+        pos_args = [a.arg for a in entry_node.args.args]
+        req_count = len(pos_args) - len(entry_node.args.defaults)
+        if len(pos_args) == 0 and entry_node.args.vararg is None:
+            return (
+                False,
+                f"Function '{entry_node.name}()' takes no arguments. Use def {entry_node.name}(gw, symbol, size): or def run(api, ...):",
+            )
+        if adapter_mode == "gateway" and req_count > 3:
+            return (
+                False,
+                f"Function '{entry_node.name}({', '.join(pos_args)})' requires {req_count} arguments, but gateway bots receive (gw, symbol, size).",
+            )
+        if adapter_mode == "delta_rest":
+            known_rest = {
+                "api", "client", "qty_btc", "qty", "quantity", "size", "symbol",
+                "limit_price", "stop_price", "signal_id", "client_order_id", "run_id", "sleep",
+            }
+            req_names = pos_args[:req_count]
+            unknown_req = [p for p in req_names if p not in known_rest]
+            if unknown_req and len(pos_args) not in (1, 3):
+                return (
+                    False,
+                    f"REST bot '{entry_node.name}' has unsupported required parameter(s): {', '.join(unknown_req)}.",
+                )
+
     return True, None
 
 
@@ -141,10 +232,16 @@ def run_uploaded_bot_isolated(code: str, gw, symbol: str, size: int, timeout_s: 
 
     effective_timeout = timeout_s if timeout_s is not None else _sandbox_timeout()
     max_bytes = _max_output_bytes()
+    max_mem_mb = _max_memory_mb()
+    max_mem_bytes = max_mem_mb * 1024 * 1024
     deadline = time.monotonic() + effective_timeout
 
     worker_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sandbox_worker.py")
-    clean_env = {"PATH": os.environ.get("PATH", ""), "PYTHONIOENCODING": "utf-8"}
+    clean_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONIOENCODING": "utf-8",
+        "SANDBOX_MAX_MEMORY_MB": str(max_mem_mb),
+    }
 
     popen_kwargs: dict = {
         "stdin": subprocess.PIPE,
@@ -192,6 +289,12 @@ def run_uploaded_bot_isolated(code: str, gw, symbol: str, size: int, timeout_s: 
         proc.stdin.flush()
 
         while True:
+            rss = _get_proc_memory_bytes(proc.pid)
+            if rss > max_mem_bytes:
+                _kill_process_tree(proc)
+                gw.console("error", f"Bot exceeded memory limit ({max_mem_mb} MB) and was stopped.")
+                raise SandboxError(f"Bot exceeded memory limit ({max_mem_mb} MB) and was stopped")
+
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _kill_process_tree(proc)
@@ -199,8 +302,13 @@ def run_uploaded_bot_isolated(code: str, gw, symbol: str, size: int, timeout_s: 
                 raise SandboxError("Bot ran too long and was stopped")
 
             try:
-                kind, line = out_queue.get(timeout=min(remaining, 0.25))
+                kind, line = out_queue.get(timeout=min(remaining, 0.1))
             except queue.Empty:
+                rss = _get_proc_memory_bytes(proc.pid)
+                if rss > max_mem_bytes:
+                    _kill_process_tree(proc)
+                    gw.console("error", f"Bot exceeded memory limit ({max_mem_mb} MB) and was stopped.")
+                    raise SandboxError(f"Bot exceeded memory limit ({max_mem_mb} MB) and was stopped")
                 if time.monotonic() >= deadline:
                     _kill_process_tree(proc)
                     gw.console("error", "Bot ran too long and was stopped.")
@@ -219,6 +327,8 @@ def run_uploaded_bot_isolated(code: str, gw, symbol: str, size: int, timeout_s: 
             assert line is not None
             msg = json.loads(line)
             if msg.get("done"):
+                if msg.get("memory_limit"):
+                    raise SandboxError(str(msg["memory_limit"]))
                 if msg.get("runaway"):
                     raise bots.BotRunaway(msg["runaway"])
                 if msg.get("exception"):
@@ -259,7 +369,9 @@ def run_uploaded_bot_isolated(code: str, gw, symbol: str, size: int, timeout_s: 
             params = msg.get("params") or {}
             resp = {"id": msg.get("id")}
             try:
-                if method == "place":
+                if method == "make_idempotent_key":
+                    resp["result"] = gw.make_idempotent_key()
+                elif method == "place":
                     resp["result"] = gw.place(
                         params["symbol"],
                         params["size"],
@@ -278,15 +390,24 @@ def run_uploaded_bot_isolated(code: str, gw, symbol: str, size: int, timeout_s: 
                     resp["result"] = True
                 elif method == "sleep":
                     req_sec = float(params.get("seconds", 0.1))
-                    scaled = max(0.0, req_sec) * gw.time_scale
-                    rem_after_check = deadline - time.monotonic()
-                    if rem_after_check <= 0 or scaled > rem_after_check:
-                        time.sleep(max(0.0, rem_after_check))
-                        _kill_process_tree(proc)
-                        gw.console("error", "Bot ran too long and was stopped.")
-                        raise SandboxError("Bot ran too long and was stopped")
-                    gw.sleep(req_sec)
-                    resp["result"] = True
+                    if getattr(gw, "use_sim_clock", False):
+                        sim_limit = max(1.0, float(os.getenv("SANDBOX_TIMEOUT", "20")))
+                        if getattr(gw, "requested_sleep_s", 0.0) + max(0.0, req_sec) > sim_limit:
+                            _kill_process_tree(proc)
+                            gw.console("error", "Bot ran too long and was stopped.")
+                            raise SandboxError("Bot ran too long and was stopped")
+                        gw.sleep(req_sec)
+                        resp["result"] = True
+                    else:
+                        scaled = max(0.0, req_sec) * gw.time_scale
+                        rem_after_check = deadline - time.monotonic()
+                        if rem_after_check <= 0 or scaled > rem_after_check:
+                            time.sleep(max(0.0, rem_after_check))
+                            _kill_process_tree(proc)
+                            gw.console("error", "Bot ran too long and was stopped.")
+                            raise SandboxError("Bot ran too long and was stopped")
+                        gw.sleep(req_sec)
+                        resp["result"] = True
                 elif method == "console":
                     gw.console("log", params.get("message", ""))
                     resp["result"] = True

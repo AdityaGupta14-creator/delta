@@ -28,7 +28,7 @@ _mock_ctx = threading.local()
 
 
 def is_mock() -> bool:
-    if getattr(_mock_ctx, "active", False):
+    if getattr(_mock_ctx, "active", False) and not getattr(_mock_ctx, "preserve_csv", False):
         return True
     return os.getenv("DELTA_MOCK") == "1" or MOCK
 
@@ -46,41 +46,62 @@ def current_data_source() -> str:
 
 
 @contextmanager
-def isolated_mock_exchange():
+def isolated_mock_exchange(clock=None, preserve_csv: bool = False):
     """Run deterministic verification on an isolated thread-local order book with zero side effects."""
     prev_active = getattr(_mock_ctx, "active", False)
     prev_orders = getattr(_mock_ctx, "orders", None)
+    prev_clock = getattr(_mock_ctx, "clock", None)
+    prev_csv = getattr(_mock_ctx, "preserve_csv", False)
     _mock_ctx.active = True
     _mock_ctx.orders = []
+    _mock_ctx.clock = clock
+    _mock_ctx.preserve_csv = preserve_csv
     try:
         yield
     finally:
         _mock_ctx.active = prev_active
         _mock_ctx.orders = prev_orders
+        _mock_ctx.clock = prev_clock
+        _mock_ctx.preserve_csv = prev_csv
 
 
 def capture_mock_context():
     return (
         bool(getattr(_mock_ctx, "active", False)),
         getattr(_mock_ctx, "orders", None),
+        getattr(_mock_ctx, "clock", None),
     )
 
 
 @contextmanager
 def use_mock_context(ctx):
-    active, orders = ctx
-    if not active:
+    active, orders, clock = ctx if len(ctx) == 3 else (ctx[0], ctx[1], None)
+    if not active and clock is None:
         yield
         return
     prev_active = getattr(_mock_ctx, "active", False)
     prev_orders = getattr(_mock_ctx, "orders", None)
+    prev_clock = getattr(_mock_ctx, "clock", None)
     _mock_ctx.active = active
     _mock_ctx.orders = orders
+    _mock_ctx.clock = clock
     try:
         yield
     finally:
         _mock_ctx.active = prev_active
         _mock_ctx.orders = prev_orders
+        _mock_ctx.clock = prev_clock
+
+
+@contextmanager
+def use_run_clock(clock):
+    """Attach a deterministic SimClock to thread-local mock/run context."""
+    prev_clock = getattr(_mock_ctx, "clock", None)
+    _mock_ctx.clock = clock
+    try:
+        yield
+    finally:
+        _mock_ctx.clock = prev_clock
 
 
 def _call(method, path, params=None, body=None, signed=False, base=None):
@@ -166,8 +187,11 @@ _price_cache: dict[str, float] = {}
 
 def mark_price(symbol: str) -> float:
     if is_mock():
-        _PRICES[symbol] = _PRICES.get(symbol, 100.0) * (1 + (random.random() - 0.5) * 0.0006)
-        return round(_PRICES[symbol], 2)
+        clk = getattr(_mock_ctx, "clock", None)
+        base = _PRICES.get(symbol, 100.0)
+        if clk is not None:
+            return clk.jitter_price(base)
+        return round(base, 2)
     if is_csv_mode():
         tick = csv_data.next_tick(symbol)
         if tick is not None:
@@ -216,12 +240,18 @@ def available_balance() -> float | None:
 
 def place_order(symbol: str, size: int, cid: str, side: str = "buy", reduce_only: bool = False):
     if is_mock() or is_csv_mode():
+        clk = getattr(_mock_ctx, "clock", None)
         tick = csv_data.current_tick(symbol) if is_csv_mode() else None
         fill_price = tick["price"] if tick else mark_price(symbol)
-        created = (tick["timestamp"] if tick and tick.get("timestamp") else time.strftime("%Y-%m-%dT%H:%M:%S"))
+        created = (
+            tick["timestamp"]
+            if tick and tick.get("timestamp")
+            else (clk.iso_ts() if clk is not None else time.strftime("%Y-%m-%dT%H:%M:%S"))
+        )
         src = "csv" if is_csv_mode() else "mock"
+        oid = clk.next_order_id() if clk is not None else random.randint(10**8, 10**9)
         o = {
-            "id": random.randint(10**8, 10**9),
+            "id": oid,
             "product_symbol": symbol,
             "client_order_id": cid,
             "side": side,
@@ -258,8 +288,8 @@ def list_orders_detailed(symbol: str) -> dict:
     if is_mock() or is_csv_mode():
         tl_orders = getattr(_mock_ctx, "orders", None) if getattr(_mock_ctx, "active", False) else None
         if tl_orders is not None:
-            rows = [_norm(o, source="mock") for o in tl_orders]
-            return {"data_source": "mock", "orders": rows, "open_count": len(rows), "history_count": 0}
+            rows = [_norm(o, source=ds) for o in tl_orders]
+            return {"data_source": ds, "orders": rows, "open_count": len(rows), "history_count": 0}
         with _lock:
             rows = [
                 _norm(o, source=ds)

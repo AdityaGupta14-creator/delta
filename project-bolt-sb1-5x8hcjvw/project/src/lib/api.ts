@@ -117,6 +117,23 @@ export function deleteUploadedBotApi(botId: string): Promise<{ ok: boolean; dele
   });
 }
 
+function normalizeRunResult(res: BackendRunResult): BackendRunResult {
+  const raw = res.verdict as string | null;
+  if (raw === 'FAILED') {
+    return { ...res, verdict: 'FAIL' };
+  }
+  if (raw === 'LUCKY') {
+    const existing = Array.isArray(res.warnings) ? res.warnings : [];
+    const luckyNote = 'Lucky pass: final order count matched, but risky code patterns remain.';
+    const warnings = existing.includes(luckyNote) ? existing : [luckyNote, ...existing];
+    return { ...res, verdict: 'PASS', warnings };
+  }
+  if (raw === 'SAFE') {
+    return { ...res, verdict: 'PASS' };
+  }
+  return res;
+}
+
 export function runTestApi(
   payload: {
     bot_id: string;
@@ -138,7 +155,7 @@ export function runTestApi(
     method: 'POST',
     body: JSON.stringify(payload),
     signal,
-  });
+  }).then(normalizeRunResult);
 }
 
 export function approveFixApi(
@@ -165,5 +182,5 @@ export function approveFixApi(
     method: 'POST',
     body: JSON.stringify(payload),
     signal,
-  });
+  }).then(normalizeRunResult);
 }

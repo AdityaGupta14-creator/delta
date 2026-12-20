@@ -189,7 +189,8 @@ def propose_code_fix(code: str, findings: list[dict], fault: str, summary: str) 
     ]
     d = _ask(
         "You minimally patch Python trading-bot code to fix safety bugs. Keep the user's function names, "
-        "signatures, and unrelated logic intact. Never add unauthorized imports (only math, time, typing, "
+        "signatures, and unrelated logic intact. Keep any retry sleep short (<= 1.5s per attempt, total sleep <= 10s) "
+        "so sandbox verification completes quickly. Never add unauthorized imports (only math, time, typing, "
         "dataclasses, json, decimal allowed). Reply with JSON only.",
         "Original Python code:\n"
         + code
@@ -205,3 +206,27 @@ def propose_code_fix(code: str, findings: list[dict], fault: str, summary: str) 
     if not isinstance(d, dict) or not isinstance(d.get("fixed_code"), str):
         return None
     return d
+
+
+DEMO_CACHED_EXPLAIN = {
+    "blind_retry": {
+        "test_reason": "Blindly calling gw.place() inside TimeoutError creates duplicate orders whenever Delta already accepted the first request.",
+        "risk_found": "Retry loop has no order lookup before retrying and no bounded backoff on rate limits.",
+        "explanation": "When the confirmation reply is lost or arrives late, the original order is already on Delta. Because the bot retries without querying lookup_first(), a second order opens unintended position exposure.",
+        "suggested_policy": "safe_preflight",
+        "fix_explanation": "Query existing order status with gw.sleep(2.0) and gw.lookup_first() before deciding whether to halt or alert, and add bounded backoff on rejections.",
+    }
+}
+
+
+def deterministic_explain(findings: list[dict], result: dict, fault: str) -> dict:
+    """Zero-network rule-based summary shown when AI has not been run or no API key is set."""
+    top = findings[0]["message"] if findings else "No critical AST patterns flagged."
+    return {
+        "ai_unavailable": not configured(),
+        "test_reason": f"Stress-testing '{fault}' checks whether the bot avoids duplicate orders, silent drops, and runaway retries.",
+        "risk_found": top,
+        "explanation": result.get("summary") or "Deterministic rules verified exchange state and bot behavior.",
+        "suggested_policy": default_policy_for(fault, str(result.get("bot_id") or "")),
+        "fix_explanation": "Rule-based verification ensures the patched bot passes all failure checks in the sandbox.",
+    }

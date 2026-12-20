@@ -49,7 +49,7 @@ def _max_upload_bytes() -> int:
 
 
 def _max_uploads_per_ip() -> int:
-    return max(1, int(os.getenv("MAX_UPLOADS_PER_IP", "10")))
+    return max(1, int(os.getenv("MAX_UPLOADS_PER_IP", "100")))
 
 
 def _max_stored_runs() -> int:
@@ -93,6 +93,7 @@ app.add_middleware(
 run_lock = threading.Lock()
 last_call: dict[str, float] = {}
 RUNS: OrderedDict[str, dict] = OrderedDict()
+SUITES: OrderedDict[str, dict] = OrderedDict()
 
 
 def _client_ip(request: Request) -> str:
@@ -117,14 +118,60 @@ def _store_run(run_id: str, meta: dict) -> None:
         RUNS.popitem(last=False)
 
 
+def _store_suite(suite_id: str, meta: dict) -> None:
+    if suite_id in SUITES:
+        SUITES.move_to_end(suite_id)
+    SUITES[suite_id] = meta
+    cap = _max_stored_runs()
+    while len(SUITES) > cap:
+        SUITES.popitem(last=False)
+
+
 class RunReq(BaseModel):
     bot_id: str
     symbol: str
     size: float
     fault: str
     side: str = "buy"
+    seed: int | None = None
     bot_name: str | None = None
     bot_code: str | None = None
+
+
+class SuiteRunReq(BaseModel):
+    bot_id: str
+    symbol: str = "BTCUSD"
+    size: float = 1
+    side: str = "buy"
+    seed: int | None = None
+    bot_name: str | None = None
+    bot_code: str | None = None
+
+
+class AiExplainReq(BaseModel):
+    bot_id: str
+    run_id: str | None = None
+    suite_id: str | None = None
+    fault: str | None = None
+    symbol: str = "BTCUSD"
+    size: float = 1
+    side: str = "buy"
+    seed: int | None = None
+    bot_name: str | None = None
+    bot_code: str | None = None
+
+
+class ApproveSuiteFixReq(BaseModel):
+    suite_id: str
+    policy: str = ""
+    bot_id: str | None = None
+    bot_name: str | None = None
+    bot_code: str | None = None
+    symbol: str = "BTCUSD"
+    size: float = 1
+    side: str = "buy"
+    seed: int | None = None
+    fix_code: str | None = None
 
 
 class FixReq(BaseModel):
@@ -249,7 +296,10 @@ def upload_bot(req: UploadBotReq, request: Request):
         raise HTTPException(400, f"Bot code is too large ({code_bytes} bytes). Maximum allowed is {max_bytes} bytes.")
     ip = _client_ip(request)
     if bots.count_uploads_for_owner(ip) >= _max_uploads_per_ip():
-        raise HTTPException(429, "Too many uploaded bots for this session. Delete an uploaded bot first.")
+        if ip in ("127.0.0.1", "::1", "localhost") and not is_judging_mode():
+            bots.evict_oldest_upload_for_owner(ip)
+        else:
+            raise HTTPException(429, "Too many uploaded bots for this session. Delete an uploaded bot first.")
     try:
         return bots.register_uploaded_bot(req.name, req.code, owner_ip=ip)
     except ValueError as e:
@@ -273,6 +323,7 @@ def _execute_single(
     side: str = "buy",
     checks: list[dict] | None = None,
     bot_b_id: str | None = None,
+    seed: int | None = None,
 ) -> dict:
     bot_meta = bots.get_bot(bot_id)
     code = bot_meta["code"]
@@ -280,11 +331,13 @@ def _execute_single(
     pick_reason = ""
 
     if fault == "auto":
-        fault, pick_reason = ai.pick_fault(code, recommended)
+        # Deterministic local pick (do not send user code to AI automatically)
+        fault = next((s for s in recommended if s in engine.SCENARIOS), "reply_lost")
+        pick_reason = f"Selected '{fault}' from static code scan findings."
     fault = engine.normalize_fault(fault)
 
-    result = engine.run_test(bot_id, symbol, size, fault, side=side)
-    ai_res = ai.analyze(code, bot_meta["findings"], result, fault, bot_id)
+    result = engine.run_test(bot_id, symbol, size, fault, side=side, seed=seed)
+    det_ai = ai.deterministic_explain(bot_meta["findings"], result, fault)
 
     fix = fixer.generate_and_validate_fix(
         bot_id=bot_id,
@@ -294,10 +347,9 @@ def _execute_single(
         symbol=symbol,
         size=size,
         side=side,
-        ai_res=ai_res,
+        ai_res=None,
     )
 
-    a = ai_res or {}
     result.update(
         block_reason=None,
         checks=checks or [],
@@ -311,10 +363,12 @@ def _execute_single(
             "risky_lines": bot_meta["risky_lines"],
         },
         ai={
-            "available": bool(ai_res),
-            "test_reason": a.get("test_reason") or pick_reason or engine.FAULTS.get(fault, fault),
-            "risk_found": a.get("risk_found") or (bot_meta["findings"][0]["message"] if bot_meta["findings"] else "none"),
-            "explanation": a.get("explanation") or result.get("summary", ""),
+            "available": ai.configured(),
+            "ai_unavailable": not ai.configured(),
+            "ran_live_ai": False,
+            "test_reason": det_ai.get("test_reason") or pick_reason or engine.FAULTS.get(fault, fault),
+            "risk_found": det_ai.get("risk_found") or (bot_meta["findings"][0]["message"] if bot_meta["findings"] else "none"),
+            "explanation": det_ai.get("explanation") or result.get("summary", ""),
             "suggested_fix": fix,
         },
     )
@@ -326,6 +380,7 @@ def _execute_single(
             "size": size,
             "fault": fault,
             "side": side,
+            "seed": seed,
             "fix_policy": (fix or {}).get("policy"),
             "fix_code": (fix or {}).get("suggested_code") if fix and not fix.get("no_safe_fix") else None,
         },
@@ -360,7 +415,281 @@ def run(req: RunReq, request: Request):
     if not run_lock.acquire(timeout=60):
         raise HTTPException(429, "Another test is running. Try again in a moment.")
     try:
-        return _execute_single(req.bot_id, req.symbol, size, req.fault, side=side, checks=checks)
+        return _execute_single(req.bot_id, req.symbol, size, req.fault, side=side, checks=checks, seed=req.seed)
+    finally:
+        run_lock.release()
+
+
+def _build_suite_payload(
+    bot_id: str,
+    symbol: str,
+    size: int,
+    side: str,
+    seed: int | None,
+    checks: list[dict],
+    bot_b_id: str | None = None,
+) -> dict:
+    bot_meta = bots.get_bot(bot_id)
+    results = [
+        _execute_single(bot_id, symbol, size, sid, side=side, checks=checks, bot_b_id=bot_b_id, seed=seed)
+        for sid in engine.CORE_FIVE_SCENARIOS
+    ]
+    overall = engine.compute_overall_verdict(results)
+    safe_cnt = sum(1 for r in results if r.get("verdict") == "SAFE")
+    lucky_cnt = sum(1 for r in results if r.get("verdict") == "LUCKY")
+    failed_cnt = sum(1 for r in results if r.get("verdict") in ("FAILED", "CANT_CHECK", None))
+    total_dups = sum(int(r.get("duplicates") or 0) for r in results)
+    total_extra_usd = round(sum(float(r.get("extra_exposure_usd") or 0.0) for r in results), 2)
+    suite_id = f"SUITE-{results[0]['seed'] if results else 42}"
+
+    suite_fix = None
+    if overall != "Safe in tested scenarios" or bot_meta["findings"]:
+        suite_fix = fixer.generate_suite_fix(
+            bot_id=bot_id,
+            bot_meta=bot_meta,
+            suite_results=results,
+            symbol=symbol,
+            size=size,
+            side=side,
+            seed=seed or 42,
+        )
+
+    payload = {
+        "suite_id": suite_id,
+        "block_reason": None,
+        "checks": checks,
+        "bot_id": bot_id,
+        "bot_b_id": bot_b_id,
+        "bot_name": bot_meta["name"],
+        "bot_version": bot_meta["version"],
+        "instrument": symbol,
+        "size": size,
+        "side": side,
+        "seed": seed if seed is not None else 42,
+        "environment": results[0]["environment"] if results else "Simulated Exchange",
+        "overall_verdict": overall,
+        "scorecard": {
+            "tests_total": len(results),
+            "safe_count": safe_cnt,
+            "lucky_count": lucky_cnt,
+            "failed_count": failed_cnt,
+            "total_duplicates": total_dups,
+            "total_extra_exposure_usd": total_extra_usd,
+        },
+        "findings": bot_meta["findings"],
+        "source": {
+            "filename": f"{bot_meta['name']}.py",
+            "code": bot_meta["code"],
+            "risky_lines": bot_meta["risky_lines"],
+        },
+        "scenarios": results,
+        "suggested_fix": suite_fix,
+        "ai": {
+            "available": ai.configured(),
+            "ai_unavailable": not ai.configured(),
+            "ran_live_ai": False,
+        },
+    }
+    _store_suite(
+        suite_id,
+        {
+            "bot_id": bot_id,
+            "symbol": symbol,
+            "size": size,
+            "side": side,
+            "seed": seed,
+            "suite_payload": payload,
+            "fix_policy": (suite_fix or {}).get("policy"),
+            "fix_code": (suite_fix or {}).get("suggested_code") if suite_fix and not suite_fix.get("no_safe_fix") else None,
+        },
+    )
+    return payload
+
+
+@app.post("/api/run-suite")
+def run_suite(req: SuiteRunReq, request: Request):
+    checks, block_msg = precheck.run_prechecks(req.symbol, req.size, req.side, CONTRACTS, MAX_SIZE)
+    if block_msg:
+        return blocked(block_msg, checks=checks)
+
+    ip = _client_ip(request)
+    if not bots.bot_exists(req.bot_id) and req.bot_code:
+        code_bytes = len(req.bot_code.encode("utf-8", errors="replace"))
+        if code_bytes <= _max_upload_bytes():
+            try:
+                bots.restore_uploaded_bot(req.bot_id, req.bot_name or "Uploaded bot", req.bot_code, owner_ip=ip)
+            except ValueError as e:
+                return blocked(str(e), checks=checks)
+
+    if not bots.bot_exists(req.bot_id):
+        return blocked("Unknown bot.", checks=checks)
+
+    _enforce_rate_limit(request)
+    size = int(req.size)
+    side = req.side.strip().lower()
+
+    if not run_lock.acquire(timeout=90):
+        raise HTTPException(429, "Another test is running. Try again in a moment.")
+    try:
+        return _build_suite_payload(req.bot_id, req.symbol, size, side, req.seed, checks)
+    finally:
+        run_lock.release()
+
+
+@app.post("/api/ai-explain")
+def ai_explain(req: AiExplainReq, request: Request):
+    """Explicitly run AI explanation & fix proposal ONLY when requested by the trader."""
+    _enforce_rate_limit(request)
+    ip = _client_ip(request)
+    if not bots.bot_exists(req.bot_id) and req.bot_code:
+        code_bytes = len(req.bot_code.encode("utf-8", errors="replace"))
+        if code_bytes <= _max_upload_bytes():
+            try:
+                bots.restore_uploaded_bot(req.bot_id, req.bot_name or "Uploaded bot", req.bot_code, owner_ip=ip)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+    if not bots.bot_exists(req.bot_id):
+        raise HTTPException(404, "Bot not found.")
+
+    bot_meta = bots.get_bot(req.bot_id)
+    code = bot_meta["code"]
+    findings = bot_meta["findings"]
+    suite_entry = SUITES.get(req.suite_id) if req.suite_id else None
+    suite_results = (suite_entry or {}).get("suite_payload", {}).get("scenarios", [])
+    fault = engine.normalize_fault(req.fault or "reply_lost")
+    sample_res = suite_results[0] if suite_results else engine.run_test(req.bot_id, req.symbol, int(req.size), fault, side=req.side, seed=req.seed)
+
+    if not ai.configured():
+        cached = ai.DEMO_CACHED_EXPLAIN.get(req.bot_id)
+        det = cached or ai.deterministic_explain(findings, sample_res, fault)
+        fix = fixer.generate_suite_fix(
+            bot_id=req.bot_id,
+            bot_meta=bot_meta,
+            suite_results=suite_results or [sample_res],
+            symbol=req.symbol,
+            size=int(req.size),
+            side=req.side,
+            seed=req.seed or 42,
+        )
+        return {
+            "ai_unavailable": True,
+            "used_cached_demo": bool(cached),
+            "message": "AI API key not configured. Showing static findings and sandbox-verified deterministic fix.",
+            "explain": det,
+            "suggested_fix": fix,
+        }
+
+    ai_res = ai.analyze(code, findings, sample_res, fault, req.bot_id)
+    ai_patch = ai.propose_code_fix(code, findings, fault, sample_res.get("summary", ""))
+    if ai_res is None and ai_patch is None:
+        cached = ai.DEMO_CACHED_EXPLAIN.get(req.bot_id)
+        det = cached or ai.deterministic_explain(findings, sample_res, fault)
+        fix = fixer.generate_suite_fix(
+            bot_id=req.bot_id,
+            bot_meta=bot_meta,
+            suite_results=suite_results or [sample_res],
+            symbol=req.symbol,
+            size=int(req.size),
+            side=req.side,
+            seed=req.seed or 42,
+        )
+        return {
+            "ai_unavailable": True,
+            "used_cached_demo": bool(cached),
+            "message": "AI provider did not respond. Showing static findings and sandbox-verified fallback.",
+            "explain": det,
+            "suggested_fix": fix,
+        }
+
+    proposed_code = (ai_patch or {}).get("fixed_code")
+    proposed_expl = (ai_patch or {}).get("explanation")
+    fix = fixer.generate_suite_fix(
+        bot_id=req.bot_id,
+        bot_meta=bot_meta,
+        suite_results=suite_results or [sample_res],
+        symbol=req.symbol,
+        size=int(req.size),
+        side=req.side,
+        seed=req.seed or 42,
+        proposed_ai_code=proposed_code,
+        proposed_ai_expl=proposed_expl,
+    )
+    return {
+        "ai_unavailable": False,
+        "used_cached_demo": False,
+        "message": "AI explanation and sandbox-verified fix ready.",
+        "explain": ai_res or ai.deterministic_explain(findings, sample_res, fault),
+        "suggested_fix": fix,
+    }
+
+
+@app.post("/api/approve-fix-suite")
+def approve_suite_fix(req: ApproveSuiteFixReq, request: Request):
+    _enforce_rate_limit(request)
+    s = SUITES.get(req.suite_id)
+    if not s and req.bot_id:
+        if not bots.bot_exists(req.bot_id) and req.bot_code:
+            code_bytes = len(req.bot_code.encode("utf-8", errors="replace"))
+            if code_bytes <= _max_upload_bytes():
+                try:
+                    bots.restore_uploaded_bot(req.bot_id, req.bot_name or "Uploaded bot", req.bot_code, owner_ip=_client_ip(request))
+                except ValueError as e:
+                    return blocked(str(e))
+        if bots.bot_exists(req.bot_id):
+            s = {
+                "bot_id": req.bot_id,
+                "symbol": req.symbol,
+                "size": int(req.size),
+                "side": req.side.strip().lower(),
+                "seed": req.seed,
+                "fix_policy": req.policy,
+                "fix_code": req.fix_code,
+            }
+    if not s:
+        return blocked("Suite run not found. Run the 5 failure tests first.")
+
+    target_policy = (req.policy or s.get("fix_policy") or "safe_preflight").strip()
+    if target_policy == "manual":
+        return blocked("No verified automatic fix is available for this bot.")
+
+    custom_code = None
+    if target_policy == "custom_patch":
+        custom_code = req.fix_code or s.get("fix_code")
+        if not custom_code:
+            return blocked("No validated custom patch is attached.")
+        from sandbox import validate_safe_for_sandbox
+
+        ok, err = validate_safe_for_sandbox(custom_code)
+        if not ok:
+            return blocked(err or "Proposed custom patch failed sandbox validation.")
+    elif not bots.bot_exists(target_policy):
+        return blocked("Unknown fix policy.")
+
+    checks, block_msg = precheck.run_prechecks(s["symbol"], s["size"], s.get("side", "buy"), CONTRACTS, MAX_SIZE)
+    if block_msg:
+        return blocked(block_msg, checks=checks)
+
+    if not run_lock.acquire(timeout=90):
+        raise HTTPException(429, "Another test is running. Try again in a moment.")
+    try:
+        bot_b_id = bots.create_bot_b_version(s["bot_id"], target_policy, custom_code=custom_code)
+        after_payload = _build_suite_payload(
+            bot_b_id,
+            s["symbol"],
+            s["size"],
+            s.get("side", "buy"),
+            s.get("seed"),
+            checks,
+            bot_b_id=bot_b_id,
+        )
+        return {
+            "approved_from_suite_id": req.suite_id,
+            "original_bot_id": s["bot_id"],
+            "applied_policy": target_policy,
+            "before": s.get("suite_payload"),
+            "after": after_payload,
+            "diff": bots.diff(s["bot_id"], bot_b_id),
+        }
     finally:
         run_lock.release()
 
@@ -427,6 +756,7 @@ def approve(req: FixReq, request: Request):
             side=p.get("side", "buy"),
             checks=checks,
             bot_b_id=bot_b_id,
+            seed=p.get("seed"),
         )
         res["approved_from_run_id"] = req.run_id
         res["original_bot_id"] = p["bot_id"]
@@ -483,10 +813,10 @@ def compare(req: CompareReq, request: Request):
 
         a_dups = sum(max(0, (c["bot_a_run"]["orders_found"] or 0) - 1) for c in comparisons)
         b_dups = sum(max(0, (c["bot_b_run"]["orders_found"] or 0) - 1) for c in comparisons)
-        a_pass = sum(1 for c in comparisons if c["bot_a_run"]["verdict"] == "PASS")
-        b_pass = sum(1 for c in comparisons if c["bot_b_run"]["verdict"] == "PASS")
-        a_fail = sum(1 for c in comparisons if c["bot_a_run"]["verdict"] == "FAIL")
-        b_fail = sum(1 for c in comparisons if c["bot_b_run"]["verdict"] == "FAIL")
+        a_pass = sum(1 for c in comparisons if c["bot_a_run"]["verdict"] in ("SAFE", "LUCKY"))
+        b_pass = sum(1 for c in comparisons if c["bot_b_run"]["verdict"] in ("SAFE", "LUCKY"))
+        a_fail = sum(1 for c in comparisons if c["bot_a_run"]["verdict"] == "FAILED")
+        b_fail = sum(1 for c in comparisons if c["bot_b_run"]["verdict"] == "FAILED")
         a_dur = sum(c["bot_a_run"]["duration_ms"] for c in comparisons)
         b_dur = sum(c["bot_b_run"]["duration_ms"] for c in comparisons)
 

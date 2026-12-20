@@ -1,61 +1,65 @@
 # Bot Pre-Flight Test
 
-Test what your Python trading bot does when an order goes wrong on Delta Exchange, before it risks real money.
+**Can I trust this trading bot with real money?**  
+Bot Pre-Flight Test runs Python trading bots inside an isolated subprocess sandbox against a simulated Delta Exchange, injects five realistic network and exchange failures, and uses deterministic rules to classify each run as **SAFE**, **LUCKY**, or **FAILED**.
+
+---
+
+## Quick Start (One Command from a Clean Checkout)
+
+```bash
+npm start
+```
+*(Or `python start.py`)*
+
+This copies `.env.example` to `.env` if missing, builds the Vite frontend if `dist/` is absent, and starts FastAPI at **`http://127.0.0.1:8000`** serving both `/` and `/api/*`.
+
+### Development Mode (Hot Reload)
+- **Backend:** `cd preflight-backend/backend && python -m uvicorn main:app --host 127.0.0.1 --port 8000`
+- **Frontend:** `npm run dev` (serves `http://localhost:5174` and proxies `/api/*` to `http://127.0.0.1:8000`)
+
+---
+
+## What It Does
+
+1. **1 Bot (`PageBot`)**: Upload a `.py` file or paste Python code (`def my_bot(gw, symbol, size):` or `def run(api, ...):`). Static AST analysis (`R1`–`R8`) highlights risky lines and summarizes findings.
+2. **2 Scenario (`PageScenario`)**: Choose a sample bot (`Blind-retry`, `Check-first`, `Wait-and-recheck`, `Capped-retry`, `Stop-and-alert`, `Silent-error`) or your uploaded bot, pick a failure scenario (`reply_lost`, `never_arrived`, `exchange_down`, `late_arrival`, `rejected`, `error_but_kept`, `auto`, or `none` control run), and configure contract, side, and size.
+3. **3 Test run (`PageTestRun`)**: Watch an interactive step-by-step timeline and action inspector with Events, API logs, Network, Errors, Orders, and Source tabs.
+4. **4 Result and fix (`PageResultFix`)**: Displays the deterministic verdict (`PASS` / `FAIL` / `Can't check`, backed by backend `SAFE` / `LUCKY` / `FAILED` rules with lucky-pass warnings), raw exchange evidence, exposure calculator, validated diff/full corrected code, **Approve fix and retest**, and **Before and after** comparison.
+
+*(The backend also exposes `/api/run-suite`, `/api/ai-explain`, `/api/approve-fix-suite`, and `/api/compare`.)*
+
+---
 
 ## Architecture
 
-- **Backend (`preflight-backend/backend/`)**: FastAPI server running an isolated Python bot sandbox (`sandbox.py` / `sandbox_worker.py`), static AST scanner (`analysis.py`, rules `R1`–`R8`), pre-order checks (`precheck.py`), fault-injecting gateway and deterministic verifier (`engine.py`), Delta Demo client (`delta.py`), optional CSV trade replay (`csv_data.py`), and AI explanation layer (`ai.py`).
-- **Frontend (`project-bolt-sb1-5x8hcjvw/project/`)**: Fixed-height (`100dvh`) 4-page React + TypeScript + Tailwind wizard (`1 Bot`, `2 Scenario`, `3 Test run`, `4 Result and fix`) using `react-resizable-panels` and `framer-motion`.
-- **Single-URL Production Mode**: FastAPI serves the built Vite `dist/` at `/` while keeping all `/api/*` endpoints on the same origin.
+- **Backend (`preflight-backend/backend/`)**:
+  - `main.py`: FastAPI endpoints (`/api/config`, `/api/bots/upload`, `/api/run`, `/api/run-suite`, `/api/ai-explain`, `/api/approve-fix`, `/api/approve-fix-suite`, `/api/compare`), rate limiting, and SPA static serving.
+  - `clock.py`: Deterministic `SimClock` and SHA-256 seeded run IDs/order IDs/mark prices (zero wall-clock jitter in deterministic mock mode).
+  - `sandbox.py` & `sandbox_worker.py`: Isolated subprocess runner with stripped environment (`PATH`, `PYTHONIOENCODING`), import allow-list (`math`, `time`, `typing`, `dataclasses`, `json`, `decimal`), blocked builtins (`open`, `eval`, `exec`, `compile`, `__import__`, `globals`, `locals`, `vars`, `getattr`, `setattr`, `delattr`, `hasattr`, `breakpoint`, `input`, `memoryview`), `SANDBOX_TIMEOUT`, stdout cap (`SANDBOX_MAX_OUTPUT_BYTES`), and memory caps (`tracemalloc` + OS `RLIMIT_AS` / `GetProcessMemoryInfo`).
+  - `analysis.py`: Static Python AST rules `R1`–`R8`.
+  - `engine.py`: Fault-injecting `Gateway`, virtual `late_arrival` timer, runaway order cap (`MAX_ORDERS_PER_RUN`), and deterministic 3-state verdict checker (`SAFE`, `LUCKY`, `FAILED`).
+  - `fixer.py` & `ai.py`: Rule-based minimal patching + explicit opt-in AI explanation/fix proposal (`POST /api/ai-explain`) with cached offline demo fallback and full 5-scenario validation (`validate_suite_fix`).
+  - `delta.py` & `csv_data.py`: Isolated mock exchange, optional historical Delta CSV replay, and optional Delta Demo REST client.
+- **Frontend (`project-bolt-sb1-5x8hcjvw/project/`)**: React 18 + TypeScript + Tailwind CSS + `react-resizable-panels`.
 
-## Failure Scenarios & Verdict Rules
+---
 
-1. **Reply gets lost (`reply_lost`)**: Order is sent to Delta, then `TimeoutError` is raised to the bot. `PASS` = `1` order. `FAIL` = `2+` or `0` orders.
-2. **Order never arrives (`never_arrived`)**: `TimeoutError` raised before anything reaches Delta. `PASS` = `1` order after safe retry, or `0` orders with trader alert. `FAIL` = `0` orders with no alert, or `2+` orders.
-3. **Exchange can't be checked (`exchange_down`)**: First order lands and reply is lost; every `gw.lookup_first()` raises `LookupError`. `PASS` = `1` order and trader alerted (no extra order after lookup failure), or `0` orders with alert. `FAIL` = extra order after failed lookup, or silent exit (`silent_after_uncertainty`).
-4. **Order arrives late (`late_arrival`)**: `TimeoutError` raised immediately while a timer delivers the original order after `LATE_DELAY` seconds. `PASS` = `1` order. `FAIL` = `2+` orders.
-5. **Order is rejected (`rejected`)**: Every `gw.place()` raises `RejectedError` (HTTP 429 style) without sending to Delta; stops at `MAX_ATTEMPTS` (`retry_storm`). `PASS` = `0` orders with alert (or `1` order). `FAIL` = retry storm or `0` orders with no alert.
-6. **Error, but the order went through (`error_but_kept`)**: Order is accepted by Delta, then the bot receives a simulated HTTP 502 (`RejectedError`, not a timeout). Same verdict rules as `reply_lost`.
-- **Quantity & Sandbox Rules**: Invalid order sizes inside `gw.place()` fail with `invalid_quantity` unless caught and alerted; runs exceeding `SANDBOX_TIMEOUT` or `SANDBOX_MAX_OUTPUT_BYTES` return `CANT_CHECK`. Silent-swallow passes emit a warning (`"The bot swallowed a timeout without alerting you"`).
+## What Is Tested
 
-## Bot Format & Sandbox Limits
-
-Bots define `def my_bot(gw, symbol, size):` and use `gw.place(symbol, size, client_order_id=...)`, `gw.lookup_first()`, `gw.sleep(seconds)`, `gw.alert(msg)`, and `gw.log(msg)`. Uploaded code runs in a stripped subprocess (`20 KB` upload cap, `SANDBOX_TIMEOUT=20s`, `256 KB` output cap) allowing only `math`, `time`, `typing`, `dataclasses`, `json`, and `decimal` imports; `os`, `sys`, network, file I/O, `eval`/`exec`, and dunders are blocked.
-
-## Running Locally & Self-Check
-
+Run the automated backend suite anytime (no API keys required):
 ```bash
-# Backend (port 8000)
 cd preflight-backend/backend
-pip install -r requirements.txt
-cp .env.example .env
-python scripts/check_delta.py   # optional: verifies outgoing IP + live Delta Demo order flow
-python -m uvicorn main:app --host 127.0.0.1 --port 8000
-
-# Frontend (port 5174)
-cd project-bolt-sb1-5x8hcjvw/project
-npm install
-npm run dev
+python -m pytest -v
 ```
+- **Unit & Matrix Tests**: `SimClock`, 3-state verdicts across all sample bots × scenarios, `R1`–`R8` AST checks, 20-run determinism assertions, 5-scenario suite & before/after fix verification, deliberate bad-fix rejection, upload validation for empty/binary/syntax/signature/1000-order bots, sandbox import/file/network/timeout/memory limits, and no-AI-key end-to-end operation.
+- **Frontend Quality**: `npm run typecheck`, `npm run lint`, and `npm run build`.
 
-Run tests without keys: `cd preflight-backend/backend && python -m pytest -v`.
+---
 
-## Deployment (Single Public Link)
+## Limitations (Honest Scope)
 
-Build and deploy with [Dockerfile](file:///c:/Users/Aditya/Desktop/Delta/Dockerfile) and [render.yaml](file:///c:/Users/Aditya/Desktop/Delta/render.yaml) (multi-stage Node build → Python FastAPI serving `/api/*` + `/` SPA, health check at `/api/health`).
-
-### Key Environment Variables
-`DELTA_API_KEY`, `DELTA_API_SECRET`, `DELTA_BASE_URL` (`https://cdn-ind.testnet.deltaex.org`), `DELTA_DATA_URL`, `DELTA_MOCK` (`0`/`1`), `DELTA_CSV_DIR`, `CSV_DEMO_BALANCE` (`10000`), `JUDGING` (`0`/`1`), `AI_PROVIDER`, `GEMINI_API_KEY`/`OPENAI_API_KEY`/`ANTHROPIC_API_KEY`, `AI_MODEL`, `CONTRACTS`, `MAX_SIZE` (`10`), `MIN_GAP` (`3.0`), `SANDBOX_TIMEOUT` (`20`), `SANDBOX_MAX_OUTPUT_BYTES` (`262144`), `LATE_DELAY` (`4`), `TIME_SCALE` (`1`), `MAX_ATTEMPTS` (`5`), `MAX_UPLOAD_BYTES` (`20480`), `MAX_UPLOADS_PER_IP` (`10`), `CORS_ORIGINS`, `FRONTEND_DIST`.
-
-### Judging Checklist
-Set these exact env values for live judged deployment:
-- `DELTA_MOCK=0` and `DELTA_CSV_DIR=` (empty)
-- `JUDGING=1` (refuses mock/CSV mode or `CORS_ORIGINS="*"` at startup)
-- `DELTA_BASE_URL=https://cdn-ind.testnet.deltaex.org` + real **Delta Demo** `DELTA_API_KEY` / `DELTA_API_SECRET` (with your server's outgoing IP whitelisted)
-- `AI_PROVIDER`, `AI_MODEL`, and corresponding API key set
-- `CORS_ORIGINS=https://<your-deployed-url>`
-
-## Known Limits
-- Does not simulate partial fills, stop-loss/bracket orders, or bot process restarts mid-flight.
-- Static AST analysis (`R1`–`R8`) inspects syntactic patterns only and cannot prove trading code is safe.
-- Passing pre-flight tests reduces known failure bugs, **not** a guarantee of safe live trading.
+- **Five core failure modes**: Models `reply_lost`, `never_arrived`, `exchange_down`, `late_arrival`, and `rejected` (plus single-run `error_but_kept`), not partial fills, order-book depth, slippage, liquidation, or bracket/OCO orders.
+- **Simulated exchange**: In-memory / CSV replay fills market/limit requests deterministically without live order-book matching.
+- **Python bots only**: Supports `def my_bot(gw, symbol, size):` gateway bots and `def run(api, ...):` Delta REST adapter bots using allow-listed stdlib modules.
+- **Safety vs. profitability**: Passing pre-flight checks verifies order-handling resilience against injected faults—it **does not** prove trading strategy profitability or guarantee safety in live markets.

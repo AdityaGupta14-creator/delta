@@ -115,9 +115,25 @@ def safe_preflight_bot(gw, symbol, size):
             gw.alert("Order status unknown after rechecks; stopped safely")
             return None
         except RejectedError as err:
+            if "502" in str(err) or "kept" in str(err).lower():
+                gw.sleep(1.0)
+                try:
+                    found = gw.lookup_first()
+                except LookupError:
+                    gw.alert("Exchange query failed after HTTP 502; halted safely")
+                    return None
+                if found:
+                    return found
+                gw.alert("Order status unknown after HTTP 502; halted safely")
+                return None
             gw.sleep(err.retry_after * attempt)
     gw.alert("Order rejected after 3 capped retries; stopped and alerted trader")
     return None
+
+
+def crashing_bot(gw, symbol, size):
+    order = gw.place(symbol, size, client_order_id=gw.make_idempotent_key())
+    return order["nonexistent_exchange_field"]
 
 
 BOTS = {
@@ -127,7 +143,8 @@ BOTS = {
     "capped_retry": {"name": "Capped-retry bot", "fn": capped_retry_bot, "version": "Original v1.0", "kind": "builtin"},
     "stop_and_alert": {"name": "Stop-and-alert bot", "fn": stop_and_alert_bot, "version": "Original v1.0", "kind": "builtin"},
     "silent": {"name": "Silent-error bot", "fn": silent_bot, "version": "Original v1.0", "kind": "builtin"},
-    "safe_preflight": {"name": "Hardened Bot B", "fn": safe_preflight_bot, "version": "Corrected v2.0", "kind": "builtin_fix"},
+    "crashing_bot": {"name": "Crashing bot", "fn": crashing_bot, "version": "Original v1.0", "kind": "builtin"},
+    "safe_preflight": {"name": "Safe pre-flight bot", "fn": safe_preflight_bot, "version": "Verified v2.0", "kind": "builtin", "selectable": True},
 }
 
 UPLOADED_BOTS: OrderedDict[str, dict] = OrderedDict()
@@ -209,6 +226,14 @@ def register_uploaded_bot(name: str, code: str, owner_ip: str = "x") -> dict:
 
 def count_uploads_for_owner(owner_ip: str) -> int:
     return sum(1 for v in UPLOADED_BOTS.values() if v.get("owner_ip") == owner_ip)
+
+
+def evict_oldest_upload_for_owner(owner_ip: str) -> bool:
+    for k, v in list(UPLOADED_BOTS.items()):
+        if v.get("owner_ip") == owner_ip:
+            del UPLOADED_BOTS[k]
+            return True
+    return False
 
 
 def delete_uploaded_bot(bot_id: str) -> bool:

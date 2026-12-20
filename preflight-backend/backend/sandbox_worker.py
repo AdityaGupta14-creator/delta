@@ -4,9 +4,19 @@ import builtins
 from decimal import Decimal
 import inspect
 import json
+import os
 import sys
+import tracemalloc
 
 ALLOWED_MODULES = {"math", "time", "typing", "dataclasses", "json", "decimal"}
+_ACTIVE_GW = None
+
+
+def _check_memory_budget():
+    max_mb = max(32, int(os.environ.get("SANDBOX_MAX_MEMORY_MB", "128")))
+    _, peak = tracemalloc.get_traced_memory()
+    if peak > max_mb * 1024 * 1024:
+        raise MemoryError(f"Peak allocation {peak // (1024 * 1024)} MB exceeded {max_mb} MB limit")
 
 
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -16,7 +26,10 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     if root not in ALLOWED_MODULES:
         allowed = ", ".join(sorted(ALLOWED_MODULES))
         raise ImportError(f"Import '{name}' is not allowed in the isolated bot sandbox. Allowed modules: {allowed}.")
-    return builtins.__import__(name, globals, locals, fromlist, level)
+    mod = builtins.__import__(name, globals, locals, fromlist, level)
+    if root == "time" and _ACTIVE_GW is not None:
+        mod.sleep = _ACTIVE_GW.sleep
+    return mod
 
 
 class RejectedError(Exception):
@@ -32,11 +45,24 @@ class BotRunaway(Exception):
     pass
 
 
+def _apply_memory_limit():
+    try:
+        max_mb = max(32, int(os.environ.get("SANDBOX_MAX_MEMORY_MB", "128")))
+        import resource  # POSIX only
+
+        limit = max_mb * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    except Exception:
+        pass
+    tracemalloc.start()
+
+
 class _SandboxGateway:
     def __init__(self):
         self._id = 0
 
     def _rpc(self, method: str, **kwargs):
+        _check_memory_budget()
         self._id += 1
         req = {"id": self._id, "method": method, "params": kwargs}
         sys.stdout.write(json.dumps(req) + "\n")
@@ -61,6 +87,9 @@ class _SandboxGateway:
                 raise ValueError(msg)
             raise RuntimeError(msg)
         return resp.get("result")
+
+    def make_idempotent_key(self):
+        return self._rpc("make_idempotent_key")
 
     def place(self, symbol, size, client_order_id=None, idempotent=False):
         return self._rpc("place", symbol=symbol, size=size, client_order_id=client_order_id, idempotent=idempotent)
@@ -211,6 +240,7 @@ def _pick_entrypoint(code: str, ns: dict):
 
 
 def main():
+    _apply_memory_limit()
     init_line = sys.stdin.readline()
     if not init_line:
         return
@@ -220,7 +250,9 @@ def main():
     size = payload["size"]
     run_id = payload.get("run_id") or "RUN-SANDBOX"
 
+    global _ACTIVE_GW
     gw = _SandboxGateway()
+    _ACTIVE_GW = gw
     safe_builtins = {
         "Exception": Exception,
         "TimeoutError": TimeoutError,
@@ -238,6 +270,8 @@ def main():
         "int": int,
         "float": float,
         "str": str,
+        "bytes": bytes,
+        "bytearray": bytearray,
         "bool": bool,
         "dict": dict,
         "list": list,
@@ -309,7 +343,12 @@ def main():
                 fn(gw)
             else:
                 fn()
+        _check_memory_budget()
         sys.stdout.write(json.dumps({"done": True}) + "\n")
+        sys.stdout.flush()
+    except MemoryError:
+        max_mb = os.environ.get("SANDBOX_MAX_MEMORY_MB", "128")
+        sys.stdout.write(json.dumps({"done": True, "memory_limit": f"Bot exceeded memory limit ({max_mb} MB) and was stopped"}) + "\n")
         sys.stdout.flush()
     except BotRunaway as exc:
         sys.stdout.write(json.dumps({"done": True, "runaway": str(exc)}) + "\n")
