@@ -333,7 +333,7 @@ export const PageTestRun: React.FC<PageTestRunProps> = ({
               { label: 'Contract', value: run?.instrument ?? '—', mono: true },
               { label: 'Order size', value: `${selectedSize} contract(s)`, mono: true },
               { label: 'Scenario', value: scenarioDisplayTitle },
-              { label: 'Environment', value: run?.environment ?? 'Delta demo' },
+              { label: 'Environment', value: run?.environment ?? 'Test sandbox' },
               { label: 'Start time', value: events[0]?.wall_ts ?? '—', mono: true },
             ].map((row) => (
               <div

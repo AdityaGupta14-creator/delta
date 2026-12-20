@@ -62,7 +62,6 @@ export const TopBar: React.FC<TopBarProps> = ({
     return () => document.removeEventListener('mousedown', onDocClick);
   }, [popoverOpen]);
 
-  const isDemo = connectionMode === 'demo';
   const isError = connectionMode === 'error';
 
   return (
@@ -134,42 +133,26 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         {/* Status chips & theme toggle */}
         <div className="order-2 flex flex-wrap items-center gap-2 text-[12.5px] lg:order-3">
-          {/* Connection status */}
-          <div
-            className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium"
-            style={{
-              backgroundColor: isDemo
-                ? 'var(--pass-soft)'
-                : isError
-                  ? 'var(--fail-soft)'
-                  : 'var(--warn-soft)',
-              borderColor: isDemo
-                ? 'var(--pass-border)'
-                : isError
-                  ? 'var(--fail-border)'
-                  : 'var(--warn-border)',
-              color: isDemo ? 'var(--pass-text)' : isError ? 'var(--fail-text)' : 'var(--warn-text)',
-            }}
-          >
-            <span
-              className="h-2 w-2 rounded-full"
+          {/* Connection status (only show when offline or connecting) */}
+          {(isError || connectionMode === 'connecting') && (
+            <div
+              className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium"
               style={{
-                backgroundColor: isDemo ? 'var(--pass)' : isError ? 'var(--fail)' : 'var(--warn)',
+                backgroundColor: isError ? 'var(--fail-soft)' : 'var(--warn-soft)',
+                borderColor: isError ? 'var(--fail-border)' : 'var(--warn-border)',
+                color: isError ? 'var(--fail-text)' : 'var(--warn-text)',
               }}
-              aria-hidden="true"
-            />
-            <span>
-              {connectionMode === 'csv'
-                ? 'Delta trade CSV replay'
-                : isDemo
-                  ? 'Connected to Delta demo exchange'
-                  : isError
-                    ? 'Backend offline'
-                    : connectionMode === 'connecting'
-                      ? 'Connecting...'
-                      : 'Sample data'}
-            </span>
-          </div>
+            >
+              <span
+                className="h-2 w-2 rounded-full"
+                style={{
+                  backgroundColor: isError ? 'var(--fail)' : 'var(--warn)',
+                }}
+                aria-hidden="true"
+              />
+              <span>{isError ? 'Backend offline' : 'Connecting...'}</span>
+            </div>
+          )}
 
           {/* Live price */}
           <div

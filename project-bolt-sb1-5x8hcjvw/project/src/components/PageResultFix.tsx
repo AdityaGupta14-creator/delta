@@ -136,10 +136,10 @@ export const PageResultFix: React.FC<PageResultFixProps> = ({
 
   const verifiedLabel =
     dataSource === 'demo'
-      ? 'Verified on: Delta demo exchange'
+      ? 'Verified in: Test sandbox'
       : dataSource === 'csv'
-        ? 'Verified on: CSV replay (not live)'
-        : 'Verified on: Sample data';
+        ? 'Verified on: Historical replay'
+        : 'Verified in: Test sandbox';
 
   const diffLines = result.ai?.suggested_fix?.diff
     ? result.ai.suggested_fix.diff.split(/\r?\n/)
